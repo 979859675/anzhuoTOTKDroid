@@ -320,7 +320,13 @@ void perf_overlay_draw(ImVec2 display, float scale) {
         chart(0, 82, 0xFF50DBEB, tr_zh("FPS"));
         chart(1, 123, 0xFFFFCE78, tr_zh("ms"));
         chart(2, 164, 0xFFA699FF, tr_zh("RAM MB"));
-        snprintf(s, sizeof s, tr_zh("GPU %s ms  |  App RAM %s"), number(a, gms), ram);
+        if ((items & OVERLAY_GPU) && (gpu_pct >= 0 || gpu_mhz > 0)) {  // (its load and clock where sysfs gives them)
+            char gl[32] = "", gc[32] = "";
+            if (gpu_pct >= 0) snprintf(gl, sizeof gl, " %d%%", gpu_pct);
+            if (gpu_mhz > 0) snprintf(gc, sizeof gc, " %d MHz", gpu_mhz);
+            snprintf(s, sizeof s, tr_zh("GPU %s ms%s%s  |  App RAM %s"), number(a, gms), gl, gc, ram);
+        } else
+            snprintf(s, sizeof s, tr_zh("GPU %s ms%s%s  |  App RAM %s"), number(a, gms), "", "", ram);
         text(s, 12, 212, 11, 0xFFE3EAF5);
         if (turnip) snprintf(s, sizeof s, tr_zh("CPU cap %s  |  %s"), cpu, drvname[0] ? drvname : "Turnip (Mesa)");
         else snprintf(s, sizeof s, tr_zh("CPU cap %s"), cpu);
