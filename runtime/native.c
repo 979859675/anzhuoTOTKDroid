@@ -20,8 +20,8 @@
 
 #include <pthread.h>
 
-#include "cheats.h"
 #include "hle.h"
+#include "hle/cam_direct.h"
 #include "kernel.h"
 #include "rt.h"
 #include "settings.h"
@@ -515,7 +515,9 @@ static const Guard guards[] = {
     {0x7000b866b0, 0x940003a8}, {0x7000b866b8, 0xaa1703e0}, {0x7000b866bc, 0xaa1403e2}, {0x7000b866c0, 0xaa1303e3},
     {0x7000b866c4, 0x94000c6d}, {0x7000b87574, 0x91013260},
 };
-int native_patch_c(Cpu *c, uint32_t i) { return fixes[i].fn(c); }
+// After the fixes' numbers: the touch camera's sites (hle/cam_direct.c), in TOTK 1.4.3's main
+#define NFIX (sizeof fixes / sizeof *fixes)
+int native_patch_c(Cpu *c, uint32_t i) { return i < NFIX ? fixes[i].fn(c) : cam_direct_hook(c, i - (uint32_t)NFIX); }
 
 static uint64_t stub_fix(uint32_t *s, uint64_t at, uint64_t site, uint32_t id, uint32_t orig, uint64_t alt) {
     const uint32_t pop[3] = {enc_ldp(16, 17, SP, 0), enc_ldr(30, SP, 16), 0x9100C3FFu};  // (the frame back, add sp #48)
@@ -554,8 +556,11 @@ static void prepare_module(Module *m) {
             nsites++;
     }
     bool is_main = m->base == MAIN_BASE;
-    uint64_t nfix = sizeof fixes / sizeof *fixes;
-    uint64_t area = (m->base + m->size + 0xFFFF) & ~0xFFFFull, asize = (nsites * 80 + nfix * 128 + 0x3FFF) & ~0x3FFFull;
+    uint32_t ncam = 0;
+    const CamDirectSite *cam = cam_direct_sites(&ncam);
+    if (!is_main || g_game_version != 143) ncam = 0;
+    uint64_t nfix = NFIX;
+    uint64_t area = (m->base + m->size + 0xFFFF) & ~0xFFFFull, asize = (nsites * 80 + (nfix + ncam) * 128 + 0x3FFF) & ~0x3FFFull;
     if (!asize) asize = 0x4000;
     plat_commit(area, asize);
     uint64_t at = area;
@@ -593,6 +598,13 @@ static void prepare_module(Module *m) {
         *w = enc_b(site, at - 128);
         nfixed++;
     }
+    for (uint32_t f = 0; f < ncam; f++) {
+        uint32_t *w = (uint32_t *)(uintptr_t)(MAIN_BASE + cam[f].offset);
+        if (*w != cam[f].word) FATAL("[native] camera hook at main+%x: %08x, not %08x\n", cam[f].offset, *w, cam[f].word);
+        uint64_t site = (uint64_t)(uintptr_t)w;
+        at += stub_fix((uint32_t *)(uintptr_t)at, at, site, (uint32_t)nfix + f, *w, 0);
+        *w = enc_b(site, at - 128);
+    }
     uint64_t t0 = m->base + m->text_off, tsz = (m->text_size + 0xFFF) & ~0xFFFull;
     __builtin___clear_cache((char *)(uintptr_t)t0, (char *)(uintptr_t)(t0 + tsz));
     __builtin___clear_cache((char *)(uintptr_t)area, (char *)(uintptr_t)(area + asize));
@@ -622,26 +634,11 @@ static void prepare_hle(void) {
         FATAL("[native] the HLE slots can't be made executable (errno %d)\n", errno);
 }
 
-// A word the port rewrites itself, or a fix's site (or its other address): a cheat that writes it is not run.
-// w: the word at addr (the code as the file has it, when cheats.c checks a cheat at boot, before this rewrites it).
-bool native_site_reserved(uint64_t addr, uint32_t w) {
-    if ((w & 0xFFE0001Fu) == 0xD4000001u || (w & ~31u) == MRS_TPIDR || (w & ~31u) == MRS_TPIDRRO ||
-        (w & ~31u) == MSR_TPIDR || (w & ~31u) == MRS_CNTPCT)
-        return true;
-    for (uint64_t f = 0; f < sizeof fixes / sizeof *fixes; f++) {
-        if (fixes[f].version != g_game_version) continue;
-        if (addr == MAIN_BASE + (fixes[f].addr - 0x7000000000ull)) return true;
-        if (fixes[f].alt && addr == MAIN_BASE + (fixes[f].alt - 0x7000000000ull)) return true;
-    }
-    return false;
-}
-
 void native_prepare(void) {
     if (!native_on()) return;
     tick_init();
     memset(g_native_tab, 0, sizeof g_native_tab);
     for (int i = 0; i < g_nmodules; i++) prepare_module(&g_modules[i]);
-    cheats_native_ready();   // the pages of the game's code that cheats write made writable, their cheats applied (cheats.c)
     prepare_hle();
 }
 
@@ -657,7 +654,6 @@ bool native_wanted(void) { return false; }
 void native_begin_boot(void) {}
 bool native_on(void) { return false; }
 void native_prepare(void) {}
-bool native_site_reserved(uint64_t addr, uint32_t w) { (void)addr, (void)w; return false; }
 void native_call(Cpu *c, uint64_t addr) { (void)c; (void)addr; }
 void native_thread_end(void) {}
 uint64_t native_ticks(void) { return 0; }

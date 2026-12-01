@@ -29,6 +29,7 @@
 uint64_t maxwell_gmem_base, maxwell_gmem_size;
 bool maxwell_gmem_map_all;
 bool maxwell_gmem_bda;
+bool maxwell_gmem_bda_compute;
 int maxwell_gmem_chunk_shift;
 bool maxwell_no_int64;
 unsigned maxwell_subgroup_stages = ~0u;
@@ -2107,7 +2108,7 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
         static const char *const ld_small[] = {"uint(gmem[ga])", "uint(int(char(gmem[ga])))",
                                                "uint(*(device ushort *)(gmem + ga))", "uint(int(*(device short *)(gmem + ga)))"};
         int nw = size == 5 ? 2 : size >= 6 ? 4 : 1;
-        if (c->glsl && (c->stage == STAGE_COMPUTE || maxwell_gmem_map_all)) {
+        if (c->glsl && ((c->stage == STAGE_COMPUTE && !maxwell_gmem_bda_compute) || maxwell_gmem_map_all)) {
             // Compute (Vulkan): the guest heap is host memory across PCIe on a discrete GPU, and a shader storing to
             // it in a loop crawls (the little chain chomps in Madam MeowMeow's house: ~4 ms a dispatch, ~0.07 ms without
             // the heap stores). The dispatch's storage buffers are copied to a device-local buffer (gfast_, address
@@ -2305,7 +2306,7 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
             c->info->uses_gmem_store = true;
             gmem_open(c, a, bits(w, 48, 1), off);
             sp(&c->body, "      uint ao_ = 0u;\n");
-            if (c->stage == STAGE_COMPUTE || maxwell_gmem_map_all) {  // (the device-local copy first, as LDG / STG)
+            if ((c->stage == STAGE_COMPUTE && !maxwell_gmem_bda_compute) || maxwell_gmem_map_all) {  // (the device-local copy first, as LDG / STG)
                 c->info->uses_gmem_map = true;
                 sp(&c->body, "      uint fw = ok ? gfind(uint(ga)) : 0xFFFFFFFFu;\n      if (fw != 0xFFFFFFFFu) {\n");
                 emit_atomic(c, "gfast_.w[fw]", op, size, v, true);
@@ -2936,6 +2937,7 @@ static bool resolve_stacks(const Ctx *c, const uint64_t *code, size_t end, int32
 // branch over code is an if (with an else when the skipped part ends by jumping over what follows), a backward
 // branch closes a loop, and jumps to a loop's header or exit are continue / break. Anything else (a jump out of
 // nested ifs, out of two loops, into the middle of a region) fails, and the shader keeps the state machine.
+unsigned maxwell_loop_guard;  // (exec.c trans_cfg_get: the most turns of a structured loop, 0 no limit)
 static __thread int g_sfail_line;  // (LARECOMP_SAVE_MSL) the first check that kept the state machine: a comment in the source
 #define SFAIL(x) ((x)->fail = true, g_sfail_line = g_sfail_line ? g_sfail_line : __LINE__)
 #define SFAIL_OK(ok) ((ok) = false, g_sfail_line = g_sfail_line ? g_sfail_line : __LINE__)
@@ -3037,7 +3039,10 @@ static void st_range_body(SCtx *x, int a, int end, int opened, int depth, int al
         if (x->latch[k] >= 0 && k != opened) {  // a loop: [k, its last back edge]
             int le = x->latch[k] + 1;
             if (le > end || x->nloops == 32 || st_skip_inside(x, k, le)) { SFAIL(x); return; }
-            sp(&x->out, "  for (;;) {\n");
+            // (the state machine's loop stops after 100000 turns; a structured one had no end: a loop over bytes the
+            // shader isn't meant to see - copy mode's stale or missing ones - never finished, and the GPU with it)
+            if (maxwell_loop_guard) sp(&x->out, "  for (; lg_ < %uu; lg_++) {\n", maxwell_loop_guard);  // (one count for all of them)
+            else sp(&x->out, "  for (;;) {\n");
             x->loops[x->nloops][0] = k, x->loops[x->nloops][1] = le, x->nloops++;
             st_range(x, k, le, k, depth + 1);
             x->nloops--;
@@ -3488,7 +3493,7 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
     if (c->uses_shared && stage != STAGE_COMPUTE) sp(&s, "  uint smem[%d];\n", SMEM_WORDS);
     if (dbg) sp(&s, maxwell_dbg_pc == 0xffffffffu ? "  float dbgv = 1.0f;\n" : "  float dbgv = -1.0f;\n");
     if (any_branch && c->structured) {
-        sp(&s, "  bool exit_now = false;\n  do {\n%s  } while (false);\n", body.buf ? body.buf : "");
+        sp(&s, "  bool exit_now = false;%s\n  do {\n%s  } while (false);\n", maxwell_loop_guard ? " uint lg_ = 0u;" : "", body.buf ? body.buf : "");
     } else if (any_branch) {
         if (c->static_stacks) sp(&s, "  uint pc = 8u;\n");
         else sp(&s, "  uint pc = 8u; uint ssy[16]; uint ssy_n = 0u; uint pbk[16]; uint pbk_n = 0u; uint pcnt[16]; uint pcnt_n = 0u;\n");

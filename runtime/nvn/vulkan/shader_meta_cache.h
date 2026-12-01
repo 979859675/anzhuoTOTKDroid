@@ -60,6 +60,7 @@ enum {
     MW_TF_CB_WINDOW       = 1u << 13,
     MW_TF_VK_OPT          = 1u << 14,  // (shaders.c: another SPIR-V hash)
     MW_TF_GMEM_CHUNKS     = 1u << 15,  // (the heap in blocks: maxwell_gmem_chunk_shift in bits 16-20)
+    MW_TF_GMEM_BDA_COMPUTE = 1u << 21, // (maxwell_gmem_bda_compute: the imported heap, Mali)
 };
 enum {
     MW_TE_NO_VS_SNAP        = 1u << 0,
@@ -69,6 +70,7 @@ enum {
     MW_TE_NO_TXD            = 1u << 4,
     MW_TE_NO_BANK2          = 1u << 5,
     MW_TE_NO_DISCARD        = 1u << 6,
+    MW_TE_LOOP_GUARD        = 1u << 7,  // (with the limit in bits 8-31)
 };
 
 enum {

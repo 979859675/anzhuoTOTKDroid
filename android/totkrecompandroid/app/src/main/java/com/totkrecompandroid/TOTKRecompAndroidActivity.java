@@ -92,32 +92,7 @@ public class TOTKRecompAndroidActivity extends SDLActivity {
 
     @Override
     protected String[] getLibraries() {
-        // (an encrypted build loads "main" itself, once its key is here: loadLibraries below)
-        return LibKey.encrypted(this) ? new String[] {"SDL3", "shaderc_shared"}
-                                      : new String[] {"SDL3", "shaderc_shared", "main"};
-    }
-
-    @Override
-    public void loadLibraries() {
-        super.loadLibraries();
-        if (!LibKey.encrypted(this)) return;
-        try {
-            File lib = LibKey.decryptTo(this);
-            setenv("LARECOMP_LIBMAIN", lib.getAbsolutePath());  // (the game's builder links against this copy)
-            System.load(lib.getAbsolutePath());
-            LibKey.setLoadedPath(lib.getAbsolutePath());
-        } catch (Throwable t) {
-            // SDL shows this as its "could not start" message; the game does not run without its library
-            throw new UnsatisfiedLinkError("the game's library: " + t.getMessage());
-        } finally {
-            LibKey.forget();  // the key is not needed once the library is in memory
-        }
-    }
-
-    @Override
-    protected String getMainSharedObject() {
-        String loaded = LibKey.loadedPath();  // SDL opens the main library by this path: the decrypted copy
-        return loaded != null ? loaded : super.getMainSharedObject();
+        return new String[] {"SDL3", "shaderc_shared", "main"};
     }
 
     @Override
@@ -1642,8 +1617,6 @@ public class TOTKRecompAndroidActivity extends SDLActivity {
             deleteTree(stage);
             Doc romfsDoc = named(children(tree, mod.id), "romfs");
             copyDocs(tree, romfsDoc, new File(stage, "romfs"));
-            Doc cheatsDoc = named(children(tree, mod.id), "cheats");  // (its cheat files: runtime/cheats.c)
-            if (cheatsDoc != null && cheatsDoc.dir) copyDocs(tree, cheatsDoc, new File(stage, "cheats"));
             for (Doc k : children(tree, mod.id))  // (its notes: the menu shows one as its description)
                 if (!k.dir && k.name != null && k.name.toLowerCase().endsWith(".txt")) copyDoc(tree, k, new File(stage, k.name));
             File dst = new File(mods, name);

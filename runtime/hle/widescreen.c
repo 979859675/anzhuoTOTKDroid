@@ -45,6 +45,7 @@ bool widescreen_allowed(void) {
     bool test = (g_allowed || ENV("LARECOMP_WIDESCREEN")) && g_settings.aspect == ASPECT_UNLOCKED;
     return (game || test) && !ENV("LARECOMP_NO_WIDESCREEN");
 }
+float widescreen_shape(void) { return widescreen_allowed() && g_shape > 1.001f ? g_shape : 1.0f; }  // (the cameras' aspect over 16:9)
 void widescreen_set_allowed(bool on) { g_allowed = on; }
 
 // In the world: the 3D scene was drawn a moment ago (vulkan/exec.c vk_scene_frame), or the game is paused over it
@@ -156,6 +157,22 @@ static bool minimap_on(void) {
     return minimap_frame && renderer_present_count() - minimap_frame <= 3;
 }
 
+// The first heart at the top left (vulkan/exec.c): the HUD without the minimap - the Pro HUD, the opening before the
+// map (issue #62: the touch controls stayed on the classic layout there). LARECOMP_HUD_HEARTS=0: the minimap alone;
+// 2 (test): the hearts alone.
+static uint64_t hearts_frame;
+void widescreen_hearts_seen(void) {
+    extern uint64_t renderer_present_count(void);
+    hearts_frame = renderer_present_count();
+}
+static bool hud_on(void) {
+    extern uint64_t renderer_present_count(void);
+    static int mode = -1;
+    if (mode < 0) mode = ENV("LARECOMP_HUD_HEARTS") ? atoi(ENV("LARECOMP_HUD_HEARTS")) : 1;
+    bool hearts = hearts_frame && renderer_present_count() - hearts_frame <= 3;
+    return mode == 2 ? hearts : minimap_on() || (mode && hearts);
+}
+
 // Playing in the world: not the title or a loading screen, no menu of the game's up (pause, map) - the touch controls'
 // icon layout (ui/touch_controls.mm); the classic one stays in the menus. TOTK's menus aren't told apart from the world
 // by the game's state (framepace_in_menu is 1.8.2's): its HUD is the sign - the minimap on screen, which the inventory,
@@ -163,7 +180,7 @@ static bool minimap_on(void) {
 bool widescreen_world_play(void) {
     extern bool vk_minimap_known(void);
     if (!in_world() || widescreen_in_menu()) return false;
-    return g_game_version != GAME_V_143 || !vk_minimap_known() || minimap_on();
+    return g_game_version != GAME_V_143 || !vk_minimap_known() || hud_on();
 }
 
 // A talk's box (vulkan/exec.c: its pane) was drawn this frame or in the last few
