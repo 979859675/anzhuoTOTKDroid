@@ -237,7 +237,7 @@ static void add_new_files(int fd, const uint64_t *h, const uint8_t *dmeta, uint6
         walk_new(root, "", known, rom_nfiles, &nf, &n, &cap);
     }
     int from_dir = n;
-    for (int i = 0; i < mods_file_count(); i++) {  // the menu's mods (LARECOMP_MODS's file first, as for replacements)
+    for (int i = 0; !DIAG_NO_MOD_ADDED && i < mods_file_count(); i++) {  // the menu's mods (LARECOMP_MODS's file first, as for replacements)
         const char *rel, *host;
         struct stat sb;
         if (!mods_file(i, &rel, &host) || !rel || bsearch(&rel, known, rom_nfiles, sizeof *known, path_cmp)) continue;
@@ -466,7 +466,7 @@ static int restbl_prepare(int fd, char *gen, size_t cap) {
         snprintf(root, sizeof root, "%s/romfs", mods_dir());
         walk_new(root, "", known, rom_nfiles, &nf, &nn, &cap_nf);
     }
-    for (int i = 0; i < mods_file_count(); i++) {
+    for (int i = 0; !DIAG_NO_MOD_ADDED && i < mods_file_count(); i++) {
         const char *rel, *host;
         struct stat sb;
         if (!mods_file(i, &rel, &host) || !rel || bsearch(&rel, known, rom_nfiles, sizeof *known, path_cmp)) continue;

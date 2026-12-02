@@ -24,8 +24,8 @@ android {
         applicationId = "com.totkrecompandroid"
         minSdk = 30
         targetSdk = 36
-        versionCode = 20
-        versionName = "0.5.2-beta+features-testy"
+        versionCode = 21
+        versionName = "0.5.2-beta+features-testz1"
         ndk {
             abiFilters += "arm64-v8a"
         }
