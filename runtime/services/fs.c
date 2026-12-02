@@ -669,7 +669,21 @@ static void storage(Service *s, IpcReq *req, IpcResp *resp) {
         uint64_t off = IN(uint64_t, 0), size = IN(uint64_t, 8);
         IpcBuf *b = out_buf(req, 0);
         if (!b) { resp->result = MAKE_RESULT(2, 6001); break; }
-        if (size > b->size) size = b->size;
+        if (size > b->size) {
+            // (diagnosis: the game's buffer is smaller than this read, so the file's entry in its resource size table
+            // is too small; the read is cut short here as before. Logged once per file.)
+            static const char *cut_last;
+            static uint64_t cut_n;
+            const char *tp = (!st->plain && !R->dlc) ? romfs_file_at(off) : NULL;
+            cut_n++;
+            if (tp != cut_last) {
+                cut_last = tp;
+                LOG("[fs] read buffer too small: %s, a read of %llu bytes into a %llu-byte buffer at %llx (%llu so far)\n",
+                    tp ? tp : "?", (unsigned long long)size, (unsigned long long)b->size, (unsigned long long)off,
+                    (unsigned long long)cut_n);
+            }
+            size = b->size;
+        }
         plat_write_prepare(b->addr, size);  // (pread into pages write tracking made read-only: EFAULT)
         ssize_t n = romfs_read(st->fd, (uint8_t *)(uintptr_t)b->addr, size, off);
         if (n < 0) LOG("[fs] storage read failed at %llx: %s\n", off, strerror(errno));

@@ -720,6 +720,13 @@ void cheats_native_ready(void) {
             ExefsRun *run = &p->w.runs[r];
             if (!run->len) continue;
             uint8_t *dst = (uint8_t *)(uintptr_t)(b + run->off);
+            {   // (diagnosis: each ExeFS write's first word, before and after, to find what it overwrites)
+                uint32_t was = 0, now = 0;
+                memcpy(&was, dst, 4);
+                memcpy(&now, run->bytes, 4);
+                LOG("[exefs] write %s/%s main+%llx (%llu bytes): %08x -> %08x\n", p->mod, p->file,
+                    (unsigned long long)run->off, (unsigned long long)run->len, was, now);
+            }
             memcpy(dst, run->bytes, run->len);
             __builtin___clear_cache((char *)dst, (char *)dst + run->len);
             writes++;
