@@ -124,8 +124,22 @@ static void test_pchtxt_errors(void) {
     CHECK(w.n == 0);
 }
 
+static void test_plugin_names(void) {
+    CHECK(exefs_is_plugin_name("subsdk1"));
+    CHECK(exefs_is_plugin_name("SUBSDK0"));
+    CHECK(exefs_is_plugin_name("subsdk12"));
+    CHECK(!exefs_is_plugin_name("subsdk"));          // no number
+    CHECK(!exefs_is_plugin_name("subsdk1.ips"));     // an extension
+    CHECK(!exefs_is_plugin_name("subsdkx"));
+    CHECK(!exefs_is_plugin_name("sdk"));
+    CHECK(!exefs_is_plugin_name("main.npdm"));
+    CHECK(!exefs_is_plugin_name("277178B7DBA1B6D4949A84778D4ABC58B31B34F5.ips"));
+    CHECK(!exefs_is_plugin_name(""));
+}
+
 int main(void) {
     test_bid();
+    test_plugin_names();
     test_ips32();
     test_ips();
     test_ips_errors();

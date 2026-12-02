@@ -4,6 +4,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+
+int exefs_is_plugin_name(const char *name) {
+    if (strncasecmp(name, "subsdk", 6) != 0) return 0;
+    const char *p = name + 6;
+    if (!*p) return 0;
+    for (; *p; p++)
+        if (*p < '0' || *p > '9') return 0;
+    return 1;
+}
 
 void exefs_writes_free(ExefsWrites *w) {
     for (int i = 0; i < w->n; i++) free(w->runs[i].bytes);
