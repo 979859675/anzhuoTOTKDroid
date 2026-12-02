@@ -7,6 +7,7 @@
 
 #include "hle.h"
 #include "kernel.h"
+#include "settings.h"
 
 // ------------------------------------------------------------------ results
 #undef R_OK
@@ -1259,6 +1260,9 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
     case 0x01: {  // SetHeapSize
         uint64_t size = x[1];
         if (size > HEAP_MAX) { x[0] = R_OUT_OF_RESOURCE; break; }
+        // the heap grown by settings heap_grow_mb, as the HeapDef table is (services/heapdef.c)
+        if (size) size += (uint64_t)g_settings.heap_grow_mb << 20;
+        if (size > HEAP_MAX) size = HEAP_MAX;
         heap_size = size;
         region_remove(HEAP_BASE);
         if (size) region_add(HEAP_BASE, size, 5, 3);

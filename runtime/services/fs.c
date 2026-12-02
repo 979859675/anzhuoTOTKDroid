@@ -12,6 +12,8 @@
 #include "../ipc.h"
 #include "../romfs_build.h"
 #include "restbl.h"
+#include "heapdef.h"
+#include "../settings.h"
 
 #define FS_PATH_NOT_FOUND MAKE_RESULT(2, 1)
 #define FS_PATH_EXISTS MAKE_RESULT(2, 2)
@@ -516,6 +518,64 @@ static int restbl_prepare(int fd, char *gen, size_t cap) {
     return ti;
 }
 
+// ------------------------------------------------------------------ HeapDef (heapdef.c)
+// The game's heaps, grown by settings heap_grow_mb: the table is written to cache/heapdef and served in place of the
+// game's (rom_index). Its base is a mod's own HeapDef when one replaces it, else the game's. -1: the game keeps its own.
+#define HEAPDEF_REL "System/HeapSize/Product.Nin_NX_NVN.HeapDef.byml.zs"
+#define HEAPDEF_FILE "cache/heapdef/HeapDef.zs"
+
+static int heapdef_prepare(int fd, char *gen, size_t cap) {
+    if (R->dlc || g_settings.heap_grow_mb <= 0) return -1;
+    int ti = -1;
+    for (int i = 0; i < rom_nfiles; i++)
+        if (!strcmp(rom_files[i].path, HEAPDEF_REL)) {
+            ti = i;
+            break;
+        }
+    if (ti < 0) {
+        LOG("[fs] HeapDef: not in the romfs; the game keeps its own heaps\n");
+        return -1;
+    }
+    char shipped[1200];
+    size_t n = 0;
+    uint8_t *in = NULL;
+    if (mods_override(HEAPDEF_REL, shipped, sizeof shipped) || mods_romfs_override(HEAPDEF_REL, shipped, sizeof shipped)) {
+        in = host_read(shipped, &n);
+    } else {
+        n = rom_files[ti].size;
+        in = malloc(n ? n : 1);
+        if (!in || img_pread(fd, in, n, (off_t)rom_files[ti].off) != (ssize_t)n) {
+            free(in);
+            in = NULL;
+        }
+    }
+    uint8_t *z = NULL;
+    size_t zn = 0;
+    int32_t dta = 0, gfx = 0;
+    const char *why = "the table cannot be read";
+    int ok = in && heapdef_grow(in, n, (uint32_t)g_settings.heap_grow_mb * 1024u, &z, &zn, &dta, &gfx, &why);
+    free(in);
+    if (!ok) {
+        free(z);
+        LOG("[fs] HeapDef: %s; the game keeps its own heaps\n", why);
+        return -1;
+    }
+    mkdir("cache", 0755);
+    mkdir("cache/heapdef", 0755);
+    FILE *f = fopen(HEAPDEF_FILE, "wb");
+    bool wrote = f && fwrite(z, 1, zn, f) == zn;
+    if (f) wrote = fclose(f) == 0 && wrote;
+    free(z);
+    if (!wrote) {
+        LOG("[fs] HeapDef: cannot write %s; the game keeps its own heaps\n", HEAPDEF_FILE);
+        return -1;
+    }
+    LOG("[fs] HeapDef grown by %d MB: DynamicTextureAllocatorMem %d -> %d KiB, Graphics %d -> %d KiB\n",
+        g_settings.heap_grow_mb, dta, dta + g_settings.heap_grow_mb * 1024, gfx, gfx + g_settings.heap_grow_mb * 1024);
+    snprintf(gen, cap, "%s", HEAPDEF_FILE);
+    return ti;
+}
+
 static void rom_index(int fd) {
     uint64_t h[10];
     if (img_pread(fd, h, sizeof h, 0) != (ssize_t)sizeof h) return;
@@ -552,9 +612,12 @@ static void rom_index(int fd) {
     mods_select_dlc(R->dlc);  // (the DLC's image: the mods of its title)
     char gen[1200];
     int gen_i = restbl_prepare(fd, gen, sizeof gen);  // the resource size table, rewritten when a mod needs it
+    char heap_gen[1200];
+    int heap_i = heapdef_prepare(fd, heap_gen, sizeof heap_gen);  // the HeapDef, grown (settings heap_grow_mb)
     for (int i = 0; i < rom_nfiles; i++) {
         char host[1200];
         if (i == gen_i) snprintf(host, sizeof host, "%s", gen);
+        else if (i == heap_i) snprintf(host, sizeof host, "%s", heap_gen);
         else if (!(!R->dlc && mods_override(rom_files[i].path, host, sizeof host)) && !mods_romfs_override(rom_files[i].path, host, sizeof host))
             continue;
         struct stat sb;

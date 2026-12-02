@@ -44,6 +44,7 @@ typedef struct {
     int lsfg_mult, lsfg_flow;
     bool motion;          // the phone's (or a controller's) gyroscope as the controller's motion sensor (hle/motion.c)
     int rumble;           // the game's vibration, % strength (0 off) on the controller, or the phone without one (hle/input.c)
+    int heap_grow_mb;     // the game's heaps grown by this many MiB (its HeapDef and guest heap, services/heapdef.c); 0 off
     int shadow_res;       // the game's shadow map size: 0 its own, 288, 256 (native.c fix_shadow_size)
     bool game_fxaa;       // the game's own FXAA pass (native.c fix_game_fxaa)
     bool shadows;         // the game's shadows drawn (off: the depth-only passes outside the 3D scene's targets skipped -

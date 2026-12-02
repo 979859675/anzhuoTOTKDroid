@@ -25,6 +25,11 @@
   the build id rule), `runtime/exefs_patch.c` and `runtime/exefs_patch.h`, with its host test `tests/exefs/`, are ported
   from [valentderah/totk-pc-recomp](https://github.com/valentderah/totk-pc-recomp) (`tools/exefs_patches.py` there, MIT).
   Same MIT License notice as above. Their use in `runtime/cheats.c` (the writes into the game's code at boot) is TOTKDroid's own.
+- **Ported from PC TotK Recomp (MIT):** the game's HeapDef BYML reader and the two-heap growth, `runtime/services/heapdef.c`
+  and `runtime/services/heapdef.h`, with its host test `tests/heapdef/`, are ported from
+  [valentderah/totk-pc-recomp](https://github.com/valentderah/totk-pc-recomp) (`runtime/resolution.c` there, MIT). Same MIT
+  License notice as above. The fixed amount (settings `heap_grow_mb`) and its use in `runtime/services/fs.c` and
+  `runtime/kernel.c` are TOTKDroid's own.
 - **Third-party code** keeps its own license, listed in [README.md](README.md#credits).
 - **Ideas and layouts from [totk-android](https://github.com/AurelioB/totk-android)** (AurelioB, MIT): the HD rumble
   mixing in `runtime/hle/input.c` (two bands to one strength, the silence threshold, the 250 ms stale value) follows its

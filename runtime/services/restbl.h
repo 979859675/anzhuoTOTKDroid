@@ -38,3 +38,5 @@ uint32_t restbl_grow(const char *key, uint32_t entry, uint64_t old, uint64_t new
 // The decompressed size of a file whose first bytes are head[0..n) (18 or more when it has them) and whose size is
 // total: the zstd frame's recorded content size, or total for a file that is not zstd.
 uint64_t restbl_content_size(const uint8_t *head, size_t n, uint64_t total);
+// A zstd frame of raw blocks holding raw (no compression; any zstd decoder reads it), malloc'd, *zn its size.
+uint8_t *restbl_zstd_raw(const uint8_t *raw, size_t n, size_t *zn);
