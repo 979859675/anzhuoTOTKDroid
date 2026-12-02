@@ -232,6 +232,11 @@ void mods_scan(void) {
     cur = was;
 }
 
+// (test build) the two files of the crash bisect Z3: their mods' replacements are not served
+static bool diag_skip(const char *path) {
+    return !strcmp(path, "Pack/ZsDic.pack.zs") || !strcmp(path, "Pack/ResidentCommon.pack.zs");
+}
+
 bool mods_romfs_override(const char *path, char *out, size_t cap) {
     if (DIAG_NO_MOD_REPLACED) return false;   // (test build)
     int lo = 0, hi = nfiles - 1, at = -1;
@@ -241,6 +246,10 @@ bool mods_romfs_override(const char *path, char *out, size_t cap) {
         else lo = mid + 1;
     }
     if (at < 0) return false;
+    if (DIAG_SKIP_FILES && diag_skip(path)) {   // (test build)
+        LOG("[diag] replacement skipped: %s\n", path);
+        return false;
+    }
     snprintf(out, cap, "%s", files[at].host);
     return true;
 }
