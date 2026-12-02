@@ -5,6 +5,12 @@ enum { OVERLAY_FPS = 1, OVERLAY_THROTTLE = 2, OVERLAY_GPU = 4, OVERLAY_CPU = 8, 
        OVERLAY_ALL = 63 };
 #include <stdbool.h>
 
+// TEST BUILD SWITCHES for the crash bisect (remove once the crash is found).
+// DIAG_NO_GROWTH: 1 = no heap growth (SetHeapSize and the HeapDef table) and no resource size table merge.
+#define DIAG_NO_GROWTH 1
+// DIAG_NO_MOD_ROMFS: 1 = the mods' RomFS files are not served (no replaced or new files); the growth stays.
+#define DIAG_NO_MOD_ROMFS 0
+
 enum { ASPECT_UNLOCKED = 0, ASPECT_ORIGINAL = 1, ASPECT_STRETCH = 2 };
 enum { RES_MATCH = 0, /* 1..8 = 1x..8x */ RES_DYNAMIC = 9, RES_Q75 = 10, RES_Q25 = 11, RES_Q50 = 12 };
 // (11 was 67% of the display: larecomp.ini "67%" now loads as RES_Q75)

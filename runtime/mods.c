@@ -233,6 +233,7 @@ void mods_scan(void) {
 }
 
 bool mods_romfs_override(const char *path, char *out, size_t cap) {
+    if (DIAG_NO_MOD_ROMFS) return false;   // (test build)
     int lo = 0, hi = nfiles - 1, at = -1;
     while (lo <= hi) {  // (the first entry with this path: the lowest-ranked mod)
         int mid = (lo + hi) / 2, c = strcmp(path, files[mid].rel);
@@ -244,7 +245,7 @@ bool mods_romfs_override(const char *path, char *out, size_t cap) {
     return true;
 }
 
-int mods_file_count(void) { return nfiles; }
+int mods_file_count(void) { return DIAG_NO_MOD_ROMFS ? 0 : nfiles; }   // (DIAG_NO_MOD_ROMFS: test build)
 
 bool mods_file(int i, const char **path, const char **host) {
     if (i < 0 || i >= nfiles) return false;

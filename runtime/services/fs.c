@@ -399,6 +399,10 @@ static uint8_t *host_read(const char *host, size_t *n) {
 // writes the host path that replaces it to gen; -1 (gen empty) when the game's table is served as it is.
 static int restbl_prepare(int fd, char *gen, size_t cap) {
     gen[0] = 0;
+    if (DIAG_NO_GROWTH) {
+        LOG("[diag] resource size table: not merged (test build)\n");
+        return -1;
+    }
     if (R->dlc || (!mods_file_count() && !mods_dir())) return -1;   // (no mod serves a file: the game's table stays)
     int ti = -1;
     for (int i = 0; i < rom_nfiles && ti < 0; i++)
@@ -525,6 +529,10 @@ static int restbl_prepare(int fd, char *gen, size_t cap) {
 #define HEAPDEF_FILE "cache/heapdef/HeapDef.zs"
 
 static int heapdef_prepare(int fd, char *gen, size_t cap) {
+    if (DIAG_NO_GROWTH) {
+        LOG("[diag] HeapDef: not grown (test build)\n");
+        return -1;
+    }
     if (R->dlc || g_settings.heap_grow_mb <= 0) return -1;
     int ti = -1;
     for (int i = 0; i < rom_nfiles; i++)
