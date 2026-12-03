@@ -22,9 +22,15 @@
 
 #include "shader.h"
 
+// fragment output kinds (ShaderKey rt_kind): 1 / 2 signed / unsigned integer; 5 / 6 unsigned 16 / 8-bit, 7 / 8 signed
+#define RT_SINT(k) ((k) == 1 || (k) == 7 || (k) == 8)
+#define RT_UINT(k) ((k) == 2 || (k) == 5 || (k) == 6)
+
 uint64_t maxwell_gmem_base, maxwell_gmem_size;
 bool maxwell_gmem_map_all;
 bool maxwell_gmem_bda;
+bool maxwell_gmem_bda_compute;
+int maxwell_gmem_chunk_shift;
 bool maxwell_no_int64;
 unsigned maxwell_subgroup_stages = ~0u;
 bool maxwell_gmem_miss_log;
@@ -2102,7 +2108,7 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
         static const char *const ld_small[] = {"uint(gmem[ga])", "uint(int(char(gmem[ga])))",
                                                "uint(*(device ushort *)(gmem + ga))", "uint(int(*(device short *)(gmem + ga)))"};
         int nw = size == 5 ? 2 : size >= 6 ? 4 : 1;
-        if (c->glsl && (c->stage == STAGE_COMPUTE || maxwell_gmem_map_all)) {
+        if (c->glsl && ((c->stage == STAGE_COMPUTE && !maxwell_gmem_bda_compute) || maxwell_gmem_map_all)) {
             // Compute (Vulkan): the guest heap is host memory across PCIe on a discrete GPU, and a shader storing to
             // it in a loop crawls (the little chain chomps in Madam MeowMeow's house: ~4 ms a dispatch, ~0.07 ms without
             // the heap stores). The dispatch's storage buffers are copied to a device-local buffer (gfast_, address
@@ -2300,7 +2306,7 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
             c->info->uses_gmem_store = true;
             gmem_open(c, a, bits(w, 48, 1), off);
             sp(&c->body, "      uint ao_ = 0u;\n");
-            if (c->stage == STAGE_COMPUTE || maxwell_gmem_map_all) {  // (the device-local copy first, as LDG / STG)
+            if ((c->stage == STAGE_COMPUTE && !maxwell_gmem_bda_compute) || maxwell_gmem_map_all) {  // (the device-local copy first, as LDG / STG)
                 c->info->uses_gmem_map = true;
                 sp(&c->body, "      uint fw = ok ? gfind(uint(ga)) : 0xFFFFFFFFu;\n      if (fw != 0xFFFFFFFFu) {\n");
                 emit_atomic(c, "gfast_.w[fw]", op, size, v, true);
@@ -2931,6 +2937,7 @@ static bool resolve_stacks(const Ctx *c, const uint64_t *code, size_t end, int32
 // branch over code is an if (with an else when the skipped part ends by jumping over what follows), a backward
 // branch closes a loop, and jumps to a loop's header or exit are continue / break. Anything else (a jump out of
 // nested ifs, out of two loops, into the middle of a region) fails, and the shader keeps the state machine.
+unsigned maxwell_loop_guard;  // (exec.c trans_cfg_get: the most turns of a structured loop, 0 no limit)
 static __thread int g_sfail_line;  // (LARECOMP_SAVE_MSL) the first check that kept the state machine: a comment in the source
 #define SFAIL(x) ((x)->fail = true, g_sfail_line = g_sfail_line ? g_sfail_line : __LINE__)
 #define SFAIL_OK(ok) ((ok) = false, g_sfail_line = g_sfail_line ? g_sfail_line : __LINE__)
@@ -3032,7 +3039,10 @@ static void st_range_body(SCtx *x, int a, int end, int opened, int depth, int al
         if (x->latch[k] >= 0 && k != opened) {  // a loop: [k, its last back edge]
             int le = x->latch[k] + 1;
             if (le > end || x->nloops == 32 || st_skip_inside(x, k, le)) { SFAIL(x); return; }
-            sp(&x->out, "  for (;;) {\n");
+            // (the state machine's loop stops after 100000 turns; a structured one had no end: a loop over bytes the
+            // shader isn't meant to see - copy mode's stale or missing ones - never finished, and the GPU with it)
+            if (maxwell_loop_guard) sp(&x->out, "  for (; lg_ < %uu; lg_++) {\n", maxwell_loop_guard);  // (one count for all of them)
+            else sp(&x->out, "  for (;;) {\n");
             x->loops[x->nloops][0] = k, x->loops[x->nloops][1] = le, x->nloops++;
             st_range(x, k, le, k, depth + 1);
             x->nloops--;
@@ -3278,6 +3288,28 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
     if (maxwell_cb_window && (stage == STAGE_VERTEX || stage == STAGE_FRAGMENT))
         info->cbwin_mask = info->cbuf_dynamic & info->cbuf_mask & 0x1FFF8u;  // (the game's: 3..16)
     glsl_rewrite(c, &body, c->body.buf ? c->body.buf : "");
+    if (info->uses_gmem && maxwell_gmem_bda && maxwell_gmem_chunk_shift && body.buf) {
+        // (the heap in blocks: maxwell_gmem_chunk_shift) every gmem_.w[i] the emitters wrote becomes gmem_w(i), the
+        // block's pointer picked by i - here, after the fact, so the one-block text stays as it was (and the shader
+        // caches made from it with it)
+        Str nb = {0};
+        const char *p = body.buf, *q;
+        while ((q = strstr(p, "gmem_.w["))) {
+            sp(&nb, "%.*sgmem_w(", (int)(q - p), p);
+            const char *e = q + 8;
+            int depth = 1;
+            for (; *e && depth; e++) {
+                if (*e == '[') depth++;
+                else if (*e == ']' && !--depth) break;
+            }
+            if (!*e) { fail(c, "unbalanced gmem_.w["); break; }
+            sp(&nb, "%.*s)", (int)(e - (q + 8)), q + 8);
+            p = e + 1;
+        }
+        sp(&nb, "%s", p);
+        free(body.buf);
+        body = nb;
+    }
     if (info->uses_gmem && (info->cbuf_mask & (1u << GMEM_BUFFER_INDEX))) fail(c, "cbuf %d clashes with gmem", GMEM_BUFFER_INDEX);
     if (info->cbuf_mask >> 18) fail(c, "cbuf index out of range");
     for (int i = 0; i < info->ntex; i++)
@@ -3329,9 +3361,15 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
         info->gmem_bda = true;
         sp(&s, "layout(buffer_reference, std430, buffer_reference_align = 4) %sbuffer GHeap { uint w[]; };\n",
            c->uses_gmem_store ? "" : "readonly ");
-        sp(&s, "layout(std430, set = %d, binding = %d) readonly buffer GHeapAddr { uvec2 a; } gheap_;\n", set,
-           GMEM_BUFFER_INDEX);
-        sp(&s, "#define gmem_ GHeap(gheap_.a)\n");
+        if (maxwell_gmem_chunk_shift) {  // (the heap in blocks, each block's address less its start: maxwell_gmem_chunk_shift)
+            sp(&s, "layout(std430, set = %d, binding = %d) readonly buffer GHeapAddr { uvec2 a[16]; } gheap_;\n", set,
+               GMEM_BUFFER_INDEX);
+            sp(&s, "#define gmem_w(i) GHeap(gheap_.a[min((i) >> %du, 15u)]).w[i]\n", maxwell_gmem_chunk_shift);
+        } else {
+            sp(&s, "layout(std430, set = %d, binding = %d) readonly buffer GHeapAddr { uvec2 a; } gheap_;\n", set,
+               GMEM_BUFFER_INDEX);
+            sp(&s, "#define gmem_ GHeap(gheap_.a)\n");
+        }
     } else if (info->uses_gmem)
         sp(&s, "layout(std430, set = %d, binding = %d) %sbuffer GMem { uint w[]; } gmem_;\n", set, GMEM_BUFFER_INDEX,
            c->uses_gmem_store ? "" : "readonly ");
@@ -3413,7 +3451,7 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
         for (int rt = 0; rt < 8; rt++) {
             if (!((c->omap_target >> (rt * 4)) & 0xF)) continue;
             int kind = key ? key->rt_kind[rt] : 0;
-            sp(&s, "layout(location = %d) out %s c%d;\n", rt, kind == 1 ? "ivec4" : kind == 2 ? "uvec4" : "vec4", rt);
+            sp(&s, "layout(location = %d) out %s c%d;\n", rt, RT_SINT(kind) ? "ivec4" : RT_UINT(kind) ? "uvec4" : "vec4", rt);
         }
         // a written depth is compared EQUAL against other shaders' positions too - TOTK's light classifier writes a
         // material id as depth, its lighting passes draw quads at that z: precise, as gl_Position, so the driver keeps
@@ -3455,7 +3493,7 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
     if (c->uses_shared && stage != STAGE_COMPUTE) sp(&s, "  uint smem[%d];\n", SMEM_WORDS);
     if (dbg) sp(&s, maxwell_dbg_pc == 0xffffffffu ? "  float dbgv = 1.0f;\n" : "  float dbgv = -1.0f;\n");
     if (any_branch && c->structured) {
-        sp(&s, "  bool exit_now = false;\n  do {\n%s  } while (false);\n", body.buf ? body.buf : "");
+        sp(&s, "  bool exit_now = false;%s\n  do {\n%s  } while (false);\n", maxwell_loop_guard ? " uint lg_ = 0u;" : "", body.buf ? body.buf : "");
     } else if (any_branch) {
         if (c->static_stacks) sp(&s, "  uint pc = 8u;\n");
         else sp(&s, "  uint pc = 8u; uint ssy[16]; uint ssy_n = 0u; uint pbk[16]; uint pbk_n = 0u; uint pcnt[16]; uint pcnt_n = 0u;\n");
@@ -3477,7 +3515,7 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
             uint32_t m = (c->omap_target >> (rt * 4)) & 0xF;
             if (!m) continue;
             int kind = key ? key->rt_kind[rt] : 0;
-            const char *cv = kind == 1 ? "int" : kind == 2 ? "uint" : "";
+            const char *cv = RT_SINT(kind) ? "int" : RT_UINT(kind) ? "uint" : "";
             for (int comp = 0; comp < 4; comp++) {
                 if (!(m & (1u << comp))) continue;
                 if (dbg) {
@@ -3485,6 +3523,12 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
                     else sp(&s, "  c%d[%d] = %s(dbgv);\n", rt, comp, cv);
                 } else if (r < 256 && c->reg_used[r]) {
                     if (kind == 0) sp(&s, "  c%d[%d] = as_f(r%d);\n", rt, comp, r);
+                    // (narrow integer targets: the register's low bits, as NVIDIA's hardware stores them; Mali
+                    // saturates wider values - the BC4 blocks drawn through RGBA16_UINT, SavageWindRecomp 9950b9e)
+                    else if (kind == 5) sp(&s, "  c%d[%d] = r%d & 0xFFFFu;\n", rt, comp, r);
+                    else if (kind == 6) sp(&s, "  c%d[%d] = r%d & 0xFFu;\n", rt, comp, r);
+                    else if (kind == 7) sp(&s, "  c%d[%d] = int(r%d << 16) >> 16;\n", rt, comp, r);
+                    else if (kind == 8) sp(&s, "  c%d[%d] = int(r%d << 24) >> 24;\n", rt, comp, r);
                     else sp(&s, "  c%d[%d] = %s(r%d);\n", rt, comp, cv, r);
                 } else {
                     sp(&s, "  c%d[%d] = 0;\n", rt, comp);
@@ -3680,7 +3724,7 @@ ShaderInfo *maxwell_translate_bounded(const uint8_t *blob, size_t max_size, size
         for (int rt = 0; rt < 8; rt++) {
             if (!((c->omap_target >> (rt * 4)) & 0xF)) continue;
             int kind = key ? key->rt_kind[rt] : 0;
-            sp(&s, "  %s4 c%d [[color(%d)]];\n", kind == 1 ? "int" : kind == 2 ? "uint" : "float", rt, rt);
+            sp(&s, "  %s4 c%d [[color(%d)]];\n", RT_SINT(kind) ? "int" : RT_UINT(kind) ? "uint" : "float", rt, rt);
         }
         if (c->omap_depth) { sp(&s, "  float depth [[depth(any)]];\n"); info->writes_depth = true; }
         sp(&s, "};\n");

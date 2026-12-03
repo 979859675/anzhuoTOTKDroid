@@ -45,6 +45,7 @@ bool widescreen_allowed(void) {
     bool test = (g_allowed || ENV("LARECOMP_WIDESCREEN")) && g_settings.aspect == ASPECT_UNLOCKED;
     return (game || test) && !ENV("LARECOMP_NO_WIDESCREEN");
 }
+float widescreen_shape(void) { return widescreen_allowed() && g_shape > 1.001f ? g_shape : 1.0f; }  // (the cameras' aspect over 16:9)
 void widescreen_set_allowed(bool on) { g_allowed = on; }
 
 // In the world: the 3D scene was drawn a moment ago (vulkan/exec.c vk_scene_frame), or the game is paused over it
@@ -156,6 +157,22 @@ static bool minimap_on(void) {
     return minimap_frame && renderer_present_count() - minimap_frame <= 3;
 }
 
+// The first heart at the top left (vulkan/exec.c): the HUD without the minimap - the Pro HUD, the opening before the
+// map (issue #62: the touch controls stayed on the classic layout there). LARECOMP_HUD_HEARTS=0: the minimap alone;
+// 2 (test): the hearts alone.
+static uint64_t hearts_frame;
+void widescreen_hearts_seen(void) {
+    extern uint64_t renderer_present_count(void);
+    hearts_frame = renderer_present_count();
+}
+static bool hud_on(void) {
+    extern uint64_t renderer_present_count(void);
+    static int mode = -1;
+    if (mode < 0) mode = ENV("LARECOMP_HUD_HEARTS") ? atoi(ENV("LARECOMP_HUD_HEARTS")) : 1;
+    bool hearts = hearts_frame && renderer_present_count() - hearts_frame <= 3;
+    return mode == 2 ? hearts : minimap_on() || (mode && hearts);
+}
+
 // Playing in the world: not the title or a loading screen, no menu of the game's up (pause, map) - the touch controls'
 // icon layout (ui/touch_controls.mm); the classic one stays in the menus. TOTK's menus aren't told apart from the world
 // by the game's state (framepace_in_menu is 1.8.2's): its HUD is the sign - the minimap on screen, which the inventory,
@@ -163,7 +180,7 @@ static bool minimap_on(void) {
 bool widescreen_world_play(void) {
     extern bool vk_minimap_known(void);
     if (!in_world() || widescreen_in_menu()) return false;
-    return g_game_version != GAME_V_143 || !vk_minimap_known() || minimap_on();
+    return g_game_version != GAME_V_143 || !vk_minimap_known() || hud_on();
 }
 
 // A talk's box (vulkan/exec.c: its pane) was drawn this frame or in the last few
@@ -203,6 +220,23 @@ float widescreen_hud_shift(float x) {
     if (t > 1) t = 1;
     t = t * t * (3 - 2 * t);
     float d = 640.0f * (g_wide - 1.0f) * t;
+    return x < 0 ? -d : d;
+}
+
+// TOTK 1.4.3 (vulkan/exec.c cbuf_info, its 1920x1080 layouts kept in the middle 16:9 part): how far a HUD pane moves,
+// from its centre x in layout units (-960..960), while playing in the world (widescreen_world_play: the minimap's disc on
+// screen - TOTK's menus, talks and loading screens hide it, so their grids stay together). As 1.8.2's above: panes
+// nearer the sides than the middle (the hearts, the minimap, the stamina wheel's corner) move out by the middle part's
+// distance to the screen's edge, the middle ones (prompts, the location name) stay, a blend in between. Before, the
+// whole HUD stayed in the middle 16:9 part on a wide screen. LARECOMP_TOTK_HUD_EDGES=0: as before.
+float widescreen_hud_shift_143(float x) {
+    static int on = -1;
+    if (on < 0) on = !ENV("LARECOMP_TOTK_HUD_EDGES") || atoi(ENV("LARECOMP_TOTK_HUD_EDGES")) != 0;
+    if (!on || g_wide <= 1.001f || !widescreen_world_play()) return 0;
+    // (a step, not 1.8.2's blend: a lone piece in a blend - the yellow heart after two rows of red ones in the 100% save
+    // - moved part of the way and stood apart from its row. The middle ones - prompts, the location name - stay)
+    if ((x < 0 ? -x : x) < 200.0f) return 0;
+    float d = 960.0f * (g_wide - 1.0f);
     return x < 0 ? -d : d;
 }
 

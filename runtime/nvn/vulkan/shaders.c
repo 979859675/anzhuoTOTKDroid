@@ -7,6 +7,7 @@
 
 #include "shaders.h"
 #include "shader_cache.h"
+#include "vk_fpenv.h"
 
 void vk_shaders_init(void) {  // (compilers are per thread: check shaderc works at all)
     shaderc_compiler_t c = shaderc_compiler_initialize();
@@ -49,6 +50,12 @@ static uint32_t *cache_load(uint64_t h, size_t *nwords) {
 
 static pthread_once_t cache_dirs_once = PTHREAD_ONCE_INIT;
 static void cache_dirs_init(void) { mkdir("cache", 0755); mkdir("cache/spirv", 0755); }
+void vk_shader_cache_ensure_dirs(void) { pthread_once(&cache_dirs_once, cache_dirs_init); }  // (from BOTWRecomp b4e80e7: .smeta files)
+// (from BOTWRecomp b4e80e7) a cached module by its hash (what a .smeta file names), NULL if there is none or it is malformed
+uint32_t *vk_spirv_load_cached(uint64_t h, size_t *nwords) {
+    if (getenv("LARECOMP_VK_NO_SPIRV_CACHE") != NULL) return NULL;
+    return cache_load(h, nwords);
+}
 static void cache_store(uint64_t h, const uint32_t *spv, size_t nwords) {
     pthread_once(&cache_dirs_once, cache_dirs_init);
     char path[64], tmp[80];
@@ -135,7 +142,8 @@ static void strip_names(uint32_t *spv, size_t *nwords) {
     *nwords = o;
 }
 
-uint32_t *vk_glsl_to_spirv(const char *src, int stage, const char *name, size_t *nwords) {
+// out_hash (optional): the cache key the module has (or would have) on disk (from BOTWRecomp b4e80e7)
+uint32_t *vk_glsl_to_spirv_ex(const char *src, int stage, const char *name, size_t *nwords, uint64_t *out_hash) {
     bool optimized = getenv("LARECOMP_VK_OPT") != NULL;
 #ifdef __ANDROID__
     uint64_t h = vk_shader_source_hash(src, stage, optimized);
@@ -144,6 +152,7 @@ uint32_t *vk_glsl_to_spirv(const char *src, int stage, const char *name, size_t 
 #else
     uint64_t h = src_hash(src, stage);
 #endif
+    if (out_hash) *out_hash = h;
     bool nocache = getenv("LARECOMP_VK_NO_SPIRV_CACHE") != NULL;
     uint32_t *out = nocache ? NULL : cache_load(h, nwords);
     if (out) return out;
@@ -160,7 +169,9 @@ uint32_t *vk_glsl_to_spirv(const char *src, int stage, const char *name, size_t 
 #endif
     shaderc_compile_options_set_optimization_level(o, optimized ? shaderc_optimization_level_performance
                                                                                   : shaderc_optimization_level_zero);
+    uint64_t fp = vk_fp_host("shaderc");  // (its optimizer folds constants in the host's FP mode: vk_fpenv.h)
     shaderc_compilation_result_t r = shaderc_compile_into_spv(comp, src, strlen(src), kind_of(stage), name, "main", o);
+    vk_fp_put(fp);
     shaderc_compile_options_release(o);
     if (shaderc_result_get_compilation_status(r) != shaderc_compilation_status_success) {
         static int nlog;
@@ -178,10 +189,16 @@ uint32_t *vk_glsl_to_spirv(const char *src, int stage, const char *name, size_t 
     return out;
 }
 
+uint32_t *vk_glsl_to_spirv(const char *src, int stage, const char *name, size_t *nwords) {
+    return vk_glsl_to_spirv_ex(src, stage, name, nwords, NULL);
+}
+
 VkShaderModule vk_module(const uint32_t *spv, size_t nwords) {
     VkShaderModuleCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = nwords * 4, .pCode = spv};
     VkShaderModule m;
+    uint64_t fp = vk_fp_host("a shader module");
     VkResult result = vkCreateShaderModule(g_vk.dev, &ci, NULL, &m);
+    vk_fp_put(fp);
     if (result != VK_SUCCESS) LOG("[shader] vkCreateShaderModule failed: %d (%zu words)\n", result, nwords);
     return result == VK_SUCCESS ? m : VK_NULL_HANDLE;
 }
@@ -264,11 +281,66 @@ VkDescriptorSetLayout vk_set_layout(const VkBindingInfo *b, int n, uint32_t set,
     return l;
 }
 
+// (sgsr1.frag: all but its texture reads)
+#define SGSR1_BODY \
+        "float fastLanczos2(float x) { float wA = x - 4.0; float wB = x * wA - wA; wA *= wA; return wB * wA; }\n" \
+               "vec2 weightY(float dx, float dy, float c, float std) {\n" \
+               "  float x = (dx * dx + dy * dy) * 0.55 + clamp(abs(c) * std, 0.0, 1.0);\n" \
+               "  float w = fastLanczos2(x);\n" \
+               "  return vec2(w, w * c);\n" \
+               "}\n" \
+               "void main() {\n" \
+               "  vec4 vi = pc.a;\n" \
+               "  vec2 uv = gl_FragCoord.xy / pc.b.xy;\n" \
+               "  vec4 color = bilinear(uv);\n" \
+               "  float alpha = color.w;\n" \
+               "  vec2 imgCoord = uv * vi.zw + vec2(-0.5, 0.5);\n" \
+               "  vec2 imgCoordPixel = floor(imgCoord);\n" \
+               "  vec2 coord = imgCoordPixel * vi.xy;\n" \
+               "  vec2 pl = imgCoord - imgCoordPixel;\n" \
+               "  vec4 left = gatherG(coord);\n" \
+               "  float edgeVote = abs(left.z - left.y) + abs(color.y - left.y) + abs(color.y - left.z);\n" \
+               "  if (edgeVote > EdgeThreshold) {\n" \
+               "    coord.x += vi.x;\n" \
+               "    vec4 right = gatherG(coord + vec2(vi.x, 0.0));\n" \
+               "    vec4 upDown;\n" \
+               "    upDown.xy = gatherG(coord + vec2(0.0, -vi.y)).wz;\n" \
+               "    upDown.zw = gatherG(coord + vec2(0.0, vi.y)).yx;\n" \
+               "    float mean = (left.y + left.z + right.x + right.w) * 0.25;\n" \
+               "    left -= vec4(mean); right -= vec4(mean); upDown -= vec4(mean);\n" \
+               "    color.w = color.y - mean;\n" \
+               "    float sum = abs(left.x) + abs(left.y) + abs(left.z) + abs(left.w) + abs(right.x) + abs(right.y) +\n" \
+               "                abs(right.z) + abs(right.w) + abs(upDown.x) + abs(upDown.y) + abs(upDown.z) + abs(upDown.w);\n" \
+               "    float sumMean = 1.014185e+01 / sum;\n" \
+               "    float std = sumMean * sumMean;\n" \
+               "    vec2 aWY = weightY(pl.x, pl.y + 1.0, upDown.x, std);\n" \
+               "    aWY += weightY(pl.x - 1.0, pl.y + 1.0, upDown.y, std);\n" \
+               "    aWY += weightY(pl.x - 1.0, pl.y - 2.0, upDown.z, std);\n" \
+               "    aWY += weightY(pl.x, pl.y - 2.0, upDown.w, std);\n" \
+               "    aWY += weightY(pl.x + 1.0, pl.y - 1.0, left.x, std);\n" \
+               "    aWY += weightY(pl.x, pl.y - 1.0, left.y, std);\n" \
+               "    aWY += weightY(pl.x, pl.y, left.z, std);\n" \
+               "    aWY += weightY(pl.x + 1.0, pl.y, left.w, std);\n" \
+               "    aWY += weightY(pl.x - 1.0, pl.y - 1.0, right.x, std);\n" \
+               "    aWY += weightY(pl.x - 2.0, pl.y - 1.0, right.y, std);\n" \
+               "    aWY += weightY(pl.x - 2.0, pl.y, right.z, std);\n" \
+               "    aWY += weightY(pl.x - 1.0, pl.y, right.w, std);\n" \
+               "    float finalY = aWY.y / aWY.x;\n" \
+               "    float maxY = max(max(left.y, left.z), max(right.x, right.w));\n" \
+               "    float minY = min(min(left.y, left.z), min(right.x, right.w));\n" \
+               "    float deltaY = clamp(EdgeSharpness * finalY, minY, maxY) - color.w;\n" \
+               "    deltaY = clamp(deltaY, -23.0 / 255.0, 23.0 / 255.0);\n" /* (smooth high contrast input) */ \
+               "    color.xyz = clamp(color.xyz + deltaY, 0.0, 1.0);\n" \
+               "  }\n" \
+               "  o = vec4(color.xyz, alpha);\n" \
+               "}\n"
+
 // ================================================================== built-in shaders
 static const char *builtin_src(const char *name, int *stage) {
     if (!strcmp(name, "present.vert")) {
         *stage = STAGE_VERTEX;
-        // pv[0].x: flip (lower-left origin), pv[1]: uv crop (origin, size). Fullscreen triangle; Vulkan NDC y points down.
+        // pv[0].x: flip (lower-left origin), pv[0].y: turn a quarter (1: the window's right edge at the image's top, 2:
+        // its left: device.c pre-rotation), pv[1]: uv crop (origin, size). Fullscreen triangle; Vulkan NDC y points down.
         return "#version 450\n"
                "layout(push_constant) uniform P { vec4 a; vec4 crop; } pc;\n"
                "layout(location = 0) out vec2 uv;\n"
@@ -276,6 +348,7 @@ static const char *builtin_src(const char *name, int *stage) {
                "  vec2 p = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2);\n"
                "  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);\n"
                "  vec2 u = vec2(p.x, pc.a.x > 0.5 ? 1.0 - p.y : p.y);\n"
+               "  if (pc.a.y > 1.5) u = vec2(u.y, 1.0 - u.x); else if (pc.a.y > 0.5) u = vec2(1.0 - u.y, u.x);\n"
                "  uv = pc.crop.xy + u * pc.crop.zw;\n"
                "}\n";
     }
@@ -310,6 +383,64 @@ static const char *builtin_src(const char *name, int *stage) {
     // differences; the edge is walked both ways until its luma leaves the edge's mean, and the pixel is moved across it
     // by how near it is to the nearer end (or by the 3x3 neighbourhood's sub-pixel blend, whichever is more). a = (1 /
     // size, size).
+    // The default since 2026-11-16 is a lighter one: the colour math mediump (GLSL ES: RelaxedPrecision, fp16 where the
+    // driver does it; texture coordinates highp), FXAA 3.11's default threshold for skipping a pixel (contrast under
+    // 1/16 or under 1/8 of its brightest neighbour; it was the "ultra" 1/32, which sent every faint edge down the slow
+    // path) and its fastest search, preset 12 (5 steps of 1, 1.5, 2, 4, 12 instead of 10). LARECOMP_FXAA_FULL=1: the
+    // previous one below.
+    static int fxaa_full = -1;
+    if (fxaa_full < 0) fxaa_full = getenv("LARECOMP_FXAA_FULL") && atoi(getenv("LARECOMP_FXAA_FULL")) != 0;
+    if (!strcmp(name, "fxaa.frag") && !fxaa_full) {
+        *stage = STAGE_FRAGMENT;
+        return "#version 310 es\n"
+               "precision mediump float;\n"
+               "precision highp int;\n"
+               "layout(set = 0, binding = 0) uniform highp sampler2D t0;\n"
+               "layout(push_constant) uniform P { highp vec4 a; highp vec4 b; } pc;\n"
+               "layout(location = 0) out vec4 o;\n"
+               "float lu(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }\n"
+               "vec3 at(highp vec2 uv) { return textureLod(t0, uv, 0.0).rgb; }\n"
+               "float la(highp vec2 uv) { return lu(at(uv)); }\n"
+               "const float steps[5] = float[](1.0, 1.5, 2.0, 4.0, 12.0);\n"
+               "void main() {\n"
+               "  highp vec2 px = pc.a.xy, uv = gl_FragCoord.xy * px;\n"
+               "  vec3 cM = at(uv);\n"
+               "  float lM = lu(cM), lN = la(uv + vec2(0.0, -px.y)), lS = la(uv + vec2(0.0, px.y));\n"
+               "  float lE = la(uv + vec2(px.x, 0.0)), lW = la(uv + vec2(-px.x, 0.0));\n"
+               "  float mx = max(lM, max(max(lN, lS), max(lE, lW))), mn = min(lM, min(min(lN, lS), min(lE, lW)));\n"
+               "  float range = mx - mn;\n"
+               "  if (range < max(0.0625, mx * 0.125)) { o = vec4(cM, 1.0); return; }\n"
+               "  float lNW = la(uv - px), lSE = la(uv + px);\n"
+               "  float lNE = la(uv + vec2(px.x, -px.y)), lSW = la(uv + vec2(-px.x, px.y));\n"
+               "  float sub = (2.0 * (lN + lS + lE + lW) + lNW + lNE + lSW + lSE) / 12.0;\n"
+               "  float subBlend = smoothstep(0.0, 1.0, clamp(abs(sub - lM) / range, 0.0, 1.0));\n"
+               "  subBlend = subBlend * subBlend * 0.75;\n"
+               "  float hor = 2.0 * abs(lN + lS - 2.0 * lM) + abs(lNE + lSE - 2.0 * lE) + abs(lNW + lSW - 2.0 * lW);\n"
+               "  float ver = 2.0 * abs(lE + lW - 2.0 * lM) + abs(lNE + lNW - 2.0 * lN) + abs(lSE + lSW - 2.0 * lS);\n"
+               "  bool isH = hor >= ver;\n"
+               "  float pL = isH ? lS : lE, nL = isH ? lN : lW;\n"
+               "  float pG = abs(pL - lM), nG = abs(nL - lM);\n"
+               "  highp float stepLen = isH ? px.y : px.x;\n"
+               "  float opp = pL, grad = pG;\n"
+               "  if (pG < nG) { stepLen = -stepLen; opp = nL; grad = nG; }\n"
+               "  highp vec2 uvE = uv + (isH ? vec2(0.0, stepLen * 0.5) : vec2(stepLen * 0.5, 0.0));\n"
+               "  highp vec2 es = isH ? vec2(px.x, 0.0) : vec2(0.0, px.y);\n"
+               "  float edgeL = (lM + opp) * 0.5, thr = grad * 0.25;\n"
+               "  highp vec2 puv = uvE + es, nuv = uvE - es;\n"
+               "  float pD = la(puv) - edgeL, nD = la(nuv) - edgeL;\n"
+               "  bool pEnd = abs(pD) >= thr, nEnd = abs(nD) >= thr;\n"
+               "  for (int i = 1; i < 5 && !(pEnd && nEnd); i++) {\n"
+               "    if (!pEnd) { puv += es * steps[i]; pD = la(puv) - edgeL; pEnd = abs(pD) >= thr; }\n"
+               "    if (!nEnd) { nuv -= es * steps[i]; nD = la(nuv) - edgeL; nEnd = abs(nD) >= thr; }\n"
+               "  }\n"
+               "  highp float pDist = isH ? puv.x - uv.x : puv.y - uv.y, nDist = isH ? uv.x - nuv.x : uv.y - nuv.y;\n"
+               "  highp float shortest = min(pDist, nDist);\n"
+               "  bool sgn = pDist <= nDist ? pD >= 0.0 : nD >= 0.0;\n"
+               "  float edgeBlend = sgn == (lM - edgeL >= 0.0) ? 0.0 : float(0.5 - shortest / (pDist + nDist));\n"
+               "  float f = max(subBlend, edgeBlend);\n"
+               "  o = vec4(at(uv + (isH ? vec2(0.0, stepLen * f) : vec2(stepLen * f, 0.0))), 1.0);\n"
+               "}\n";
+    }
     if (!strcmp(name, "fxaa.frag")) {
         *stage = STAGE_FRAGMENT;
         return "#version 450\n"
@@ -413,6 +544,84 @@ static const char *builtin_src(const char *name, int *stage) {
     // b.xy = input size (alpha: bilinear, for the 3D scene's composite: exec.c scene_upscale). 12 taps around the
     // source pixel, direction / edge length from luma, Lanczos-2-like weights stretched along the edge, clamped to the
     // nearest 4 (no ringing).
+    // The default since 2026-11-16 is a lighter EASU, after the ideas in atyuwen's "Optimizing FSR" (written anew here
+    // from FSR 1, not from that post's code): the edge analysis runs once, on the luma bilinearly interpolated at the
+    // sample point, instead of at the 4 nearest texels and blended; where the luma has no edge (|dir|^2 < 1/128) the
+    // result is the plain bilinear of the 4 nearest texels and the 12 Lanczos weights are skipped; the colour math is
+    // mediump (RelaxedPrecision: fp16 where the driver does it), coordinates highp. Still 12 texelFetch: a bilinear
+    // sampler on the 3D scene's A2B10G10R10 image misread on Turnip (see sgsr1.frag). The deringing clamp stays.
+    // LARECOMP_EASU_FULL=1: the full one below.
+    static int easu_full = -1;
+    if (easu_full < 0) easu_full = getenv("LARECOMP_EASU_FULL") && atoi(getenv("LARECOMP_EASU_FULL")) != 0;
+    if (!strcmp(name, "easu.frag") && !easu_full) {
+        *stage = STAGE_FRAGMENT;
+        return "#version 310 es\n"
+               "precision mediump float;\n"
+               "precision highp int;\n"
+               "layout(set = 0, binding = 0) uniform highp sampler2D t;\n"
+               "layout(push_constant) uniform P { highp vec4 a; highp vec4 b; } pc;\n"
+               "layout(location = 0) out vec4 o;\n"
+               "vec3 tap(ivec2 p) { return texelFetch(t, clamp(p, ivec2(0), ivec2(pc.b.xy) - 1), 0).rgb; }\n"
+               "float lum(vec3 c) { return c.g + 0.5 * (c.r + c.b); }\n"
+               "void tapf(inout vec3 ac, inout float aw, vec2 off, vec2 dir, vec2 len2, float lob, float clp, vec3 c) {\n"
+               "  vec2 v = vec2(dot(off, dir), dot(off, vec2(-dir.y, dir.x))) * len2;\n"
+               "  float d2 = min(dot(v, v), clp);\n"
+               "  float wb = 0.4 * d2 - 1.0, wa = lob * d2 - 1.0;\n"
+               "  wb *= wb; wa *= wa;\n"
+               "  float w = (1.5625 * wb - 0.5625) * wa;\n"
+               "  ac += c * w; aw += w;\n"
+               "}\n"
+               "void main() {\n"
+               "  highp vec2 hp = floor(gl_FragCoord.xy) * pc.a.xy + pc.a.zw;\n"
+               "  float alpha = texture(t, (hp + 0.5) / pc.b.xy).a;\n"
+               "  highp vec2 fpf = floor(hp);\n"
+               "  vec2 pp = vec2(hp - fpf);\n"
+               "  ivec2 fp = ivec2(fpf);\n"
+               "  //    b c\n"
+               "  //  e f g h\n"
+               "  //  i j k l\n"
+               "  //    n o\n"
+               "  vec3 bC = tap(fp + ivec2(0, -1)), cC = tap(fp + ivec2(1, -1));\n"
+               "  vec3 eC = tap(fp + ivec2(-1, 0)), fC = tap(fp), gC = tap(fp + ivec2(1, 0)), hC = tap(fp + ivec2(2, 0));\n"
+               "  vec3 iC = tap(fp + ivec2(-1, 1)), jC = tap(fp + ivec2(0, 1)), kC = tap(fp + ivec2(1, 1)), lC = tap(fp + ivec2(2, 1));\n"
+               "  vec3 nC = tap(fp + ivec2(0, 2)), oC = tap(fp + ivec2(1, 2));\n"
+               "  float bL = lum(bC), cL = lum(cC), eL = lum(eC), fL = lum(fC), gL = lum(gC), hL = lum(hC);\n"
+               "  float iL = lum(iC), jL = lum(jC), kL = lum(kC), lL = lum(lC), nL = lum(nC), oL = lum(oC);\n"
+               "  vec4 w = vec4((1.0 - pp.x) * (1.0 - pp.y), pp.x * (1.0 - pp.y), (1.0 - pp.x) * pp.y, pp.x * pp.y);\n"
+               // the luma cross around the sample point (up, left, centre, right, down), each bilinear over its 2x2
+               "  float xU = dot(w, vec4(bL, cL, fL, gL)), xL = dot(w, vec4(eL, fL, iL, jL)), xM = dot(w, vec4(fL, gL, jL, kL));\n"
+               "  float xR = dot(w, vec4(gL, hL, kL, lL)), xD = dot(w, vec4(jL, kL, nL, oL));\n"
+               "  float dx = xR - xL, dy = xD - xU;\n"
+               "  vec2 dir = vec2(dx, dy);\n"
+               "  float dr = dot(dir, dir);\n"
+               "  vec3 bil = fC * w.x + gC * w.y + jC * w.z + kC * w.w;\n"
+               "  if (dr < 1.0 / 128.0) { o = vec4(bil, alpha); return; }\n"
+               "  float lx = clamp(abs(dx) / max(max(abs(xR - xM), abs(xM - xL)), 1.0 / 1024.0), 0.0, 1.0);\n"
+               "  float ly = clamp(abs(dy) / max(max(abs(xD - xM), abs(xM - xU)), 1.0 / 1024.0), 0.0, 1.0);\n"
+               "  float len = (lx * lx + ly * ly) * 0.5; len *= len;\n"
+               "  dir *= inversesqrt(dr);\n"
+               "  float stretch = 1.0 / max(abs(dir.x), abs(dir.y));\n"
+               "  vec2 len2 = vec2(1.0 + (stretch - 1.0) * len, 1.0 - 0.5 * len);\n"
+               "  float lob = 0.5 - 0.29 * len, clp = 1.0 / lob;\n"
+               "  vec3 mn = min(min(fC, gC), min(jC, kC)), mx = max(max(fC, gC), max(jC, kC));\n"
+               "  vec3 ac = vec3(0.0);\n"
+               "  float aw = 0.0;\n"
+               "  tapf(ac, aw, vec2(0.0, -1.0) - pp, dir, len2, lob, clp, bC);\n"
+               "  tapf(ac, aw, vec2(1.0, -1.0) - pp, dir, len2, lob, clp, cC);\n"
+               "  tapf(ac, aw, vec2(-1.0, 1.0) - pp, dir, len2, lob, clp, iC);\n"
+               "  tapf(ac, aw, vec2(0.0, 1.0) - pp, dir, len2, lob, clp, jC);\n"
+               "  tapf(ac, aw, vec2(0.0, 0.0) - pp, dir, len2, lob, clp, fC);\n"
+               "  tapf(ac, aw, vec2(-1.0, 0.0) - pp, dir, len2, lob, clp, eC);\n"
+               "  tapf(ac, aw, vec2(1.0, 1.0) - pp, dir, len2, lob, clp, kC);\n"
+               "  tapf(ac, aw, vec2(2.0, 1.0) - pp, dir, len2, lob, clp, lC);\n"
+               "  tapf(ac, aw, vec2(2.0, 0.0) - pp, dir, len2, lob, clp, hC);\n"
+               "  tapf(ac, aw, vec2(1.0, 0.0) - pp, dir, len2, lob, clp, gC);\n"
+               "  tapf(ac, aw, vec2(1.0, 2.0) - pp, dir, len2, lob, clp, oC);\n"
+               "  tapf(ac, aw, vec2(0.0, 2.0) - pp, dir, len2, lob, clp, nC);\n"
+               // (weights summing to ~0: the bilinear result, as for the flat case)
+               "  o = vec4(aw > 1.0 / 1024.0 ? min(mx, max(mn, ac / aw)) : bil, alpha);\n"
+               "}\n";
+    }
     if (!strcmp(name, "easu.frag")) {
         *stage = STAGE_FRAGMENT;
         return "#version 450\n"
@@ -492,14 +701,27 @@ static const char *builtin_src(const char *name, int *stage) {
     // sample's (the 3D scene's composite: exec.c scene_upscale), where SGSR writes 1. Its gathers and its bilinear
     // sample are texelFetch here (Vulkan's own rules: texel centers, (i0,j1) (i1,j1) (i1,j0) (i0,j0), clamp): on the 3D
     // scene's A2B10G10R10 image textureGather and the sampler gave Turnip (Adreno 830) a blurred, speckled image, the
-    // same shader through the sampler was right on the RGBA8 final image.
-    if (!strcmp(name, "sgsr1.frag")) {
+    // same shader through the sampler was right on the RGBA8 final image. On Mali (0.8-0.9 ms of the frame at
+    // 2008x896 -> 2142x960, 4-20 texelFetch a pixel) the sampler's bilinear and textureGather, as SGSR has them; other
+    // drivers (Qualcomm's, Xclipse) keep the texelFetch version until measured there. LARECOMP_SGSR_FETCH=1 / 0: the
+    // texelFetch / gather version everywhere; "sgsr1f.frag" is always texelFetch (LARECOMP_AB=<n>:sgsrfetch).
+    if (!strcmp(name, "sgsr1.frag") || !strcmp(name, "sgsr1f.frag")) {
         *stage = STAGE_FRAGMENT;
-        return "#version 450\n"
-               "layout(set = 0, binding = 0) uniform sampler2D ps0;\n"
-               "layout(push_constant) uniform P { vec4 a; vec4 b; } pc;\n"
-               "layout(location = 0) out vec4 o;\n"
-               "const float EdgeThreshold = 8.0 / 255.0, EdgeSharpness = 2.0;\n"
+        extern bool vk_driver_is_turnip(void);
+        const char *fe = getenv("LARECOMP_SGSR_FETCH");
+        bool fetch = name[5] == 'f' || (fe ? atoi(fe) != 0 : vk_driver_is_turnip() || g_vk.props.vendorID != 0x13B5);
+#define SGSR1_HEAD                                                                                                     \
+    "#version 450\n"                                                                                                   \
+    "layout(set = 0, binding = 0) uniform sampler2D ps0;\n"                                                            \
+    "layout(push_constant) uniform P { vec4 a; vec4 b; } pc;\n"                                                        \
+    "layout(location = 0) out vec4 o;\n"                                                                               \
+    "const float EdgeThreshold = 8.0 / 255.0, EdgeSharpness = 2.0;\n"
+        if (!fetch)
+            return SGSR1_HEAD
+               "vec4 bilinear(vec2 uv) { return texture(ps0, uv); }\n"
+               "vec4 gatherG(vec2 uv) { return textureGather(ps0, uv, 1); }\n"
+               SGSR1_BODY;
+        return SGSR1_HEAD
                "vec4 tx(ivec2 p) { return texelFetch(ps0, clamp(p, ivec2(0), ivec2(pc.a.zw) - 1), 0); }\n"
                "vec4 bilinear(vec2 uv) {\n"
                "  vec2 x = uv * pc.a.zw - 0.5, f = fract(x);\n"
@@ -510,57 +732,7 @@ static const char *builtin_src(const char *name, int *stage) {
                "  ivec2 i = ivec2(floor(uv * pc.a.zw - 0.5));\n"
                "  return vec4(tx(i + ivec2(0, 1)).g, tx(i + ivec2(1, 1)).g, tx(i + ivec2(1, 0)).g, tx(i).g);\n"
                "}\n"
-               "float fastLanczos2(float x) { float wA = x - 4.0; float wB = x * wA - wA; wA *= wA; return wB * wA; }\n"
-               "vec2 weightY(float dx, float dy, float c, float std) {\n"
-               "  float x = (dx * dx + dy * dy) * 0.55 + clamp(abs(c) * std, 0.0, 1.0);\n"
-               "  float w = fastLanczos2(x);\n"
-               "  return vec2(w, w * c);\n"
-               "}\n"
-               "void main() {\n"
-               "  vec4 vi = pc.a;\n"
-               "  vec2 uv = gl_FragCoord.xy / pc.b.xy;\n"
-               "  vec4 color = bilinear(uv);\n"
-               "  float alpha = color.w;\n"
-               "  vec2 imgCoord = uv * vi.zw + vec2(-0.5, 0.5);\n"
-               "  vec2 imgCoordPixel = floor(imgCoord);\n"
-               "  vec2 coord = imgCoordPixel * vi.xy;\n"
-               "  vec2 pl = imgCoord - imgCoordPixel;\n"
-               "  vec4 left = gatherG(coord);\n"
-               "  float edgeVote = abs(left.z - left.y) + abs(color.y - left.y) + abs(color.y - left.z);\n"
-               "  if (edgeVote > EdgeThreshold) {\n"
-               "    coord.x += vi.x;\n"
-               "    vec4 right = gatherG(coord + vec2(vi.x, 0.0));\n"
-               "    vec4 upDown;\n"
-               "    upDown.xy = gatherG(coord + vec2(0.0, -vi.y)).wz;\n"
-               "    upDown.zw = gatherG(coord + vec2(0.0, vi.y)).yx;\n"
-               "    float mean = (left.y + left.z + right.x + right.w) * 0.25;\n"
-               "    left -= vec4(mean); right -= vec4(mean); upDown -= vec4(mean);\n"
-               "    color.w = color.y - mean;\n"
-               "    float sum = abs(left.x) + abs(left.y) + abs(left.z) + abs(left.w) + abs(right.x) + abs(right.y) +\n"
-               "                abs(right.z) + abs(right.w) + abs(upDown.x) + abs(upDown.y) + abs(upDown.z) + abs(upDown.w);\n"
-               "    float sumMean = 1.014185e+01 / sum;\n"
-               "    float std = sumMean * sumMean;\n"
-               "    vec2 aWY = weightY(pl.x, pl.y + 1.0, upDown.x, std);\n"
-               "    aWY += weightY(pl.x - 1.0, pl.y + 1.0, upDown.y, std);\n"
-               "    aWY += weightY(pl.x - 1.0, pl.y - 2.0, upDown.z, std);\n"
-               "    aWY += weightY(pl.x, pl.y - 2.0, upDown.w, std);\n"
-               "    aWY += weightY(pl.x + 1.0, pl.y - 1.0, left.x, std);\n"
-               "    aWY += weightY(pl.x, pl.y - 1.0, left.y, std);\n"
-               "    aWY += weightY(pl.x, pl.y, left.z, std);\n"
-               "    aWY += weightY(pl.x + 1.0, pl.y, left.w, std);\n"
-               "    aWY += weightY(pl.x - 1.0, pl.y - 1.0, right.x, std);\n"
-               "    aWY += weightY(pl.x - 2.0, pl.y - 1.0, right.y, std);\n"
-               "    aWY += weightY(pl.x - 2.0, pl.y, right.z, std);\n"
-               "    aWY += weightY(pl.x - 1.0, pl.y, right.w, std);\n"
-               "    float finalY = aWY.y / aWY.x;\n"
-               "    float maxY = max(max(left.y, left.z), max(right.x, right.w));\n"
-               "    float minY = min(min(left.y, left.z), min(right.x, right.w));\n"
-               "    float deltaY = clamp(EdgeSharpness * finalY, minY, maxY) - color.w;\n"
-               "    deltaY = clamp(deltaY, -23.0 / 255.0, 23.0 / 255.0);\n"  // (smooth high contrast input)
-               "    color.xyz = clamp(color.xyz + deltaY, 0.0, 1.0);\n"
-               "  }\n"
-               "  o = vec4(color.xyz, alpha);\n"
-               "}\n";
+               SGSR1_BODY;
     }
     // FSR 1 RCAS: contrast-adaptive sharpening of the EASU output (same size). a.x = sharpness (exp2(-stops)),
     // b.xy = image size. The lobe is limited so the result stays inside the neighbours' range; noise is damped.
