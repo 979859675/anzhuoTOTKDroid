@@ -1,0 +1,24 @@
+{
+  "ok": true,
+  "notice": {
+    "enabled": true,
+    "id": "2026-12-10-1",
+    "title": "星战花生 公告",
+    "html": "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><style>\n:root{--bg:#FFFDF6;--ink:#3B2A1A;--ink2:#7A6347;--acc:#9A6400;--line:#F1DFAE;--tint:#FFF0C2;--tint-ink:#7A4F00}\n@media (prefers-color-scheme: dark){:root{--bg:#241C14;--ink:#FFF1D2;--ink2:#CDB48C;--acc:#FFD43B;--line:#3A2E20;--tint:#3A2D17;--tint-ink:#FFD43B}}\n*{box-sizing:border-box}\nbody{margin:0;background:var(--bg);color:var(--ink);font-family:system-ui,-apple-system,\"Noto Sans SC\",\"Microsoft YaHei\",sans-serif;line-height:1.75;padding:14px 14px 18px}\nh1{font-size:18px;color:var(--acc);margin:0 0 8px}\nh2{font-size:15px;color:var(--acc);margin:16px 0 6px}\np{margin:8px 0;font-size:14px}\nli{font-size:14px;margin:5px 0}\n.hl{color:var(--acc);font-weight:600}\n.date{color:var(--ink2);font-size:12px;margin-top:14px;border-top:1px solid var(--line);padding-top:10px}\na{color:var(--acc)}\n</style></head><body><h1>星战花生 公告</h1><p>欢迎使用星战花生定制版！这条弹窗由后台控制：<b>内容、显示频率、更新提示、停止维护公告</b>都能在管理页修改，保存后下次打开即生效。</p><h2>本条公告</h2><ul><li class=\"hl\">新增：登录后后台公告弹窗（就是你正在看的这条）</li><li class=\"hl\">界面汉化：左上角构建标签、右上角性能浮层</li><li class=\"hl\">常见问题与更新下载已指向官网 hs.xzbbk.cn</li></ul><p class=\"date\">发布于 2026-12-10 · 内容由后台 notice.json 控制，可随时更换</p></body></html>",
+    "frequency": "open",
+    "daily_times": 3,
+    "min_version": "",
+    "update": {
+      "enabled": false,
+      "force": false,
+      "version": "0.1.26",
+      "url": "https://hs.xzbbk.cn/StarWarPeanuts-0.1.26.apk",
+      "note": ""
+    },
+    "maintenance": {
+      "enabled": false,
+      "block": true,
+      "html": "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><style>\n:root{--bg:#FFFDF6;--ink:#3B2A1A;--ink2:#7A6347;--acc:#9A6400;--line:#F1DFAE;--tint:#FFF0C2;--tint-ink:#7A4F00}\n@media (prefers-color-scheme: dark){:root{--bg:#241C14;--ink:#FFF1D2;--ink2:#CDB48C;--acc:#FFD43B;--line:#3A2E20;--tint:#3A2D17;--tint-ink:#FFD43B}}\n*{box-sizing:border-box}\nbody{margin:0;background:var(--bg);color:var(--ink);font-family:system-ui,-apple-system,\"Noto Sans SC\",\"Microsoft YaHei\",sans-serif;line-height:1.75;padding:14px 14px 18px}\nh1{font-size:18px;color:var(--acc);margin:0 0 8px}\nh2{font-size:15px;color:var(--acc);margin:16px 0 6px}\np{margin:8px 0;font-size:14px}\nli{font-size:14px;margin:5px 0}\n.hl{color:var(--acc);font-weight:600}\n.date{color:var(--ink2);font-size:12px;margin-top:14px;border-top:1px solid var(--line);padding-top:10px}\na{color:var(--acc)}\n</style></head><body><h1>本版本已停止维护</h1><p>感谢一路使用。此版本不再提供更新与技术支持，仍可离线游玩；最新版本与说明见官网 <b>hs.xzbbk.cn</b>。</p><p class=\"date\">此内容由后台「停止维护」开关控制，后台关闭后此页不再出现</p></body></html>"
+    }
+  }
+}
