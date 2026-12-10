@@ -57,6 +57,8 @@ void opt_indent(int step);
 void opt_end(void);
 // the next page's first row takes the controller's cursor. Cleared by the next opt_begin / call.
 void opt_focus_first(bool on);
+// The last row's item id (a row ends with an item of no id: GetItemID() after it is 0)
+unsigned opt_row_id(void);
 
 // Android: call inside each scrollable child before drawing its controls (a finger drags it; a flick glides).
 void ui_touch_scroll();

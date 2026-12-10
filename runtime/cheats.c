@@ -512,26 +512,6 @@ static int add_patch(const char *mod, const char *file, ExefsWrites *w, int ok, 
     return 1;
 }
 
-// The mod's code plugin (exefs/subsdk<N>) in one of its exefs folders: its name into which; 1 when there is one.
-// The port runs no mod plugin, so a mod with one has its ExeFS patch files left out: the patches were made for the
-// plugin's code too (PC: "Use <mod> without its code"). The mod's other files stay.
-static int mod_plugin(char (*dirs)[1200], int nd, char *which, size_t cap) {
-    for (int d = 0; d < nd; d++) {
-        DIR *dir = opendir(dirs[d]);
-        if (!dir) continue;
-        int found = 0;
-        for (struct dirent *e; !found && (e = readdir(dir));) {
-            if (exefs_is_plugin_name(e->d_name)) {
-                snprintf(which, cap, "%s", e->d_name);
-                found = 1;
-            }
-        }
-        closedir(dir);
-        if (found) return 1;
-    }
-    return 0;
-}
-
 // The patch files of the mods that are on, for main's build (head: main's NSO header). They go to g_patch.
 static void collect_patches(const uint8_t head[0x60]) {
     char bid[65];
@@ -542,12 +522,6 @@ static void collect_patches(const uint8_t head[0x60]) {
         if (!mods[k].on) continue;
         char dirs[8][1200];
         int nd = mods_exefs_dirs(mods[k].name, dirs, 8);
-        char plugin[80] = "";
-        if (mod_plugin(dirs, nd, plugin, sizeof plugin)) {
-            LOG("[exefs] %s: its code plugin %s does not run in the port; its ExeFS patch files are left out (its other files stay)\n",
-                mods[k].name, plugin);
-            continue;
-        }
         for (int d = 0; d < nd; d++) {
             DIR *dir = opendir(dirs[d]);
             if (!dir) continue;
@@ -746,13 +720,6 @@ void cheats_native_ready(void) {
             ExefsRun *run = &p->w.runs[r];
             if (!run->len) continue;
             uint8_t *dst = (uint8_t *)(uintptr_t)(b + run->off);
-            {   // (diagnosis: each ExeFS write's first word, before and after, to find what it overwrites)
-                uint32_t was = 0, now = 0;
-                memcpy(&was, dst, 4);
-                memcpy(&now, run->bytes, 4);
-                LOG("[exefs] write %s/%s main+%llx (%llu bytes): %08x -> %08x\n", p->mod, p->file,
-                    (unsigned long long)run->off, (unsigned long long)run->len, was, now);
-            }
             memcpy(dst, run->bytes, run->len);
             __builtin___clear_cache((char *)dst, (char *)dst + run->len);
             writes++;

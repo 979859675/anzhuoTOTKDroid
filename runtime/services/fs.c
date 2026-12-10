@@ -12,8 +12,6 @@
 #include "../ipc.h"
 #include "../romfs_build.h"
 #include "restbl.h"
-#include "heapdef.h"
-#include "../settings.h"
 
 #define FS_PATH_NOT_FOUND MAKE_RESULT(2, 1)
 #define FS_PATH_EXISTS MAKE_RESULT(2, 2)
@@ -28,10 +26,35 @@ static int romfs_fd = -1;
 // read of the image goes through img_pread. Kept over a reboot (the same files).
 #define VIRT_FD (-2)
 static RomfsVirtual *romfs_virt;
-static ssize_t img_pread(int fd, void *dst, size_t n, uint64_t off) {
+static ssize_t img_pread_once(int fd, void *dst, size_t n, uint64_t off) {
     if (fd == VIRT_FD) return romfs_virt ? (ssize_t)romfs_virtual_read(romfs_virt, dst, n, off) : -1;
     return pread(fd, dst, n, (off_t)off);
 }
+
+// A read by the kernel into the game's memory (pread) can't fault: a page that write tracking made read-only (the copy
+// mode, Mali) fails it with EFAULT, or cuts it short. The callers open the pages first (plat_write_prepare), but the
+// render thread, a frame ahead, may close them again before the read gets there (plat_written_pages) - then part of a
+// file stayed zeros or old bytes, and the game went on with them: #88 (Mali-G1) and #157 (Mali-G720) crashed at the same
+// place (a null object at main+5bc780, ~25 ms after a null read at main+28595c8), once right after "storage read failed
+// ... Bad address". So what's left is opened again and read again, a few times; fs_read_retries counts it.
+static uint64_t fs_read_retries;
+static ssize_t pread_guest(int fd, void *dst, size_t n, uint64_t off) {
+    size_t done = 0;
+    for (int tries = 0; done < n;) {
+        errno = 0;
+        ssize_t r = img_pread_once(fd, (uint8_t *)dst + done, n - done, off + done);
+        if (r > 0) { done += (size_t)r; tries = 0; continue; }  // (short: the end of the file next, or a closed page)
+        if (r == 0) break;
+        if (errno != EFAULT || ++tries > 8) return done ? (ssize_t)done : -1;
+        plat_write_prepare((uint64_t)(uintptr_t)dst + done, n - done);
+        uint64_t k = __atomic_add_fetch(&fs_read_retries, 1, __ATOMIC_RELAXED);
+        if ((k & (k - 1)) == 0)
+            LOG("[fs] a read into the game's memory found its pages read-only again: read again (%llu times)\n",
+                (unsigned long long)k);
+    }
+    return (ssize_t)done;
+}
+static ssize_t img_pread(int fd, void *dst, size_t n, uint64_t off) { return pread_guest(fd, dst, n, off); }
 static uint64_t img_size(int fd) {
     if (fd == VIRT_FD) return romfs_virt ? romfs_virtual_size(romfs_virt) : 0;
     struct stat sb;
@@ -237,7 +260,7 @@ static void add_new_files(int fd, const uint64_t *h, const uint8_t *dmeta, uint6
         walk_new(root, "", known, rom_nfiles, &nf, &n, &cap);
     }
     int from_dir = n;
-    for (int i = 0; !DIAG_NO_MOD_ADDED && i < mods_file_count(); i++) {  // the menu's mods (LARECOMP_MODS's file first, as for replacements)
+    for (int i = 0; i < mods_file_count(); i++) {  // the menu's mods (LARECOMP_MODS's file first, as for replacements)
         const char *rel, *host;
         struct stat sb;
         if (!mods_file(i, &rel, &host) || !rel || bsearch(&rel, known, rom_nfiles, sizeof *known, path_cmp)) continue;
@@ -399,10 +422,6 @@ static uint8_t *host_read(const char *host, size_t *n) {
 // writes the host path that replaces it to gen; -1 (gen empty) when the game's table is served as it is.
 static int restbl_prepare(int fd, char *gen, size_t cap) {
     gen[0] = 0;
-    if (DIAG_NO_GROWTH) {
-        LOG("[diag] resource size table: not merged (test build)\n");
-        return -1;
-    }
     if (R->dlc || (!mods_file_count() && !mods_dir())) return -1;   // (no mod serves a file: the game's table stays)
     int ti = -1;
     for (int i = 0; i < rom_nfiles && ti < 0; i++)
@@ -466,7 +485,7 @@ static int restbl_prepare(int fd, char *gen, size_t cap) {
         snprintf(root, sizeof root, "%s/romfs", mods_dir());
         walk_new(root, "", known, rom_nfiles, &nf, &nn, &cap_nf);
     }
-    for (int i = 0; !DIAG_NO_MOD_ADDED && i < mods_file_count(); i++) {
+    for (int i = 0; i < mods_file_count(); i++) {
         const char *rel, *host;
         struct stat sb;
         if (!mods_file(i, &rel, &host) || !rel || bsearch(&rel, known, rom_nfiles, sizeof *known, path_cmp)) continue;
@@ -522,68 +541,6 @@ static int restbl_prepare(int fd, char *gen, size_t cap) {
     return ti;
 }
 
-// ------------------------------------------------------------------ HeapDef (heapdef.c)
-// The game's heaps, grown by settings heap_grow_mb: the table is written to cache/heapdef and served in place of the
-// game's (rom_index). Its base is a mod's own HeapDef when one replaces it, else the game's. -1: the game keeps its own.
-#define HEAPDEF_REL "System/HeapSize/Product.Nin_NX_NVN.HeapDef.byml.zs"
-#define HEAPDEF_FILE "cache/heapdef/HeapDef.zs"
-
-static int heapdef_prepare(int fd, char *gen, size_t cap) {
-    if (DIAG_NO_GROWTH) {
-        LOG("[diag] HeapDef: not grown (test build)\n");
-        return -1;
-    }
-    if (R->dlc || g_settings.heap_grow_mb <= 0) return -1;
-    int ti = -1;
-    for (int i = 0; i < rom_nfiles; i++)
-        if (!strcmp(rom_files[i].path, HEAPDEF_REL)) {
-            ti = i;
-            break;
-        }
-    if (ti < 0) {
-        LOG("[fs] HeapDef: not in the romfs; the game keeps its own heaps\n");
-        return -1;
-    }
-    char shipped[1200];
-    size_t n = 0;
-    uint8_t *in = NULL;
-    if (mods_override(HEAPDEF_REL, shipped, sizeof shipped) || mods_romfs_override(HEAPDEF_REL, shipped, sizeof shipped)) {
-        in = host_read(shipped, &n);
-    } else {
-        n = rom_files[ti].size;
-        in = malloc(n ? n : 1);
-        if (!in || img_pread(fd, in, n, (off_t)rom_files[ti].off) != (ssize_t)n) {
-            free(in);
-            in = NULL;
-        }
-    }
-    uint8_t *z = NULL;
-    size_t zn = 0;
-    int32_t dta = 0, gfx = 0;
-    const char *why = "the table cannot be read";
-    int ok = in && heapdef_grow(in, n, (uint32_t)g_settings.heap_grow_mb * 1024u, &z, &zn, &dta, &gfx, &why);
-    free(in);
-    if (!ok) {
-        free(z);
-        LOG("[fs] HeapDef: %s; the game keeps its own heaps\n", why);
-        return -1;
-    }
-    mkdir("cache", 0755);
-    mkdir("cache/heapdef", 0755);
-    FILE *f = fopen(HEAPDEF_FILE, "wb");
-    bool wrote = f && fwrite(z, 1, zn, f) == zn;
-    if (f) wrote = fclose(f) == 0 && wrote;
-    free(z);
-    if (!wrote) {
-        LOG("[fs] HeapDef: cannot write %s; the game keeps its own heaps\n", HEAPDEF_FILE);
-        return -1;
-    }
-    LOG("[fs] HeapDef grown by %d MB: DynamicTextureAllocatorMem %d -> %d KiB, Graphics %d -> %d KiB\n",
-        g_settings.heap_grow_mb, dta, dta + g_settings.heap_grow_mb * 1024, gfx, gfx + g_settings.heap_grow_mb * 1024);
-    snprintf(gen, cap, "%s", HEAPDEF_FILE);
-    return ti;
-}
-
 static void rom_index(int fd) {
     uint64_t h[10];
     if (img_pread(fd, h, sizeof h, 0) != (ssize_t)sizeof h) return;
@@ -620,12 +577,9 @@ static void rom_index(int fd) {
     mods_select_dlc(R->dlc);  // (the DLC's image: the mods of its title)
     char gen[1200];
     int gen_i = restbl_prepare(fd, gen, sizeof gen);  // the resource size table, rewritten when a mod needs it
-    char heap_gen[1200];
-    int heap_i = heapdef_prepare(fd, heap_gen, sizeof heap_gen);  // the HeapDef, grown (settings heap_grow_mb)
     for (int i = 0; i < rom_nfiles; i++) {
         char host[1200];
         if (i == gen_i) snprintf(host, sizeof host, "%s", gen);
-        else if (i == heap_i) snprintf(host, sizeof host, "%s", heap_gen);
         else if (!(!R->dlc && mods_override(rom_files[i].path, host, sizeof host)) && !mods_romfs_override(rom_files[i].path, host, sizeof host))
             continue;
         struct stat sb;
@@ -677,7 +631,7 @@ static ssize_t romfs_read(int fd, uint8_t *dst, uint64_t size, uint64_t off) {
                 memcpy(dst + done, ov[i].mem + in, (size_t)r);
             } else {
                 if (ov[i].fd < 0) ov[i].fd = open(ov[i].path, O_RDONLY);
-                r = in < ov[i].size ? pread(ov[i].fd, dst + done, n < ov[i].size - in ? n : ov[i].size - in, (off_t)in) : 0;
+                r = in < ov[i].size ? pread_guest(ov[i].fd, dst + done, n < ov[i].size - in ? n : ov[i].size - in, in) : 0;
             }
             if (r < 0) r = 0;
             if ((uint64_t)r < n) memset(dst + done + r, 0, n - r);
@@ -740,21 +694,7 @@ static void storage(Service *s, IpcReq *req, IpcResp *resp) {
         uint64_t off = IN(uint64_t, 0), size = IN(uint64_t, 8);
         IpcBuf *b = out_buf(req, 0);
         if (!b) { resp->result = MAKE_RESULT(2, 6001); break; }
-        if (size > b->size) {
-            // (diagnosis: the game's buffer is smaller than this read, so the file's entry in its resource size table
-            // is too small; the read is cut short here as before. Logged once per file.)
-            static const char *cut_last;
-            static uint64_t cut_n;
-            const char *tp = (!st->plain && !R->dlc) ? romfs_file_at(off) : NULL;
-            cut_n++;
-            if (tp != cut_last) {
-                cut_last = tp;
-                LOG("[fs] read buffer too small: %s, a read of %llu bytes into a %llu-byte buffer at %llx (%llu so far)\n",
-                    tp ? tp : "?", (unsigned long long)size, (unsigned long long)b->size, (unsigned long long)off,
-                    (unsigned long long)cut_n);
-            }
-            size = b->size;
-        }
+        if (size > b->size) size = b->size;
         plat_write_prepare(b->addr, size);  // (pread into pages write tracking made read-only: EFAULT)
         ssize_t n = romfs_read(st->fd, (uint8_t *)(uintptr_t)b->addr, size, off);
         if (n < 0) LOG("[fs] storage read failed at %llx: %s\n", off, strerror(errno));
@@ -859,7 +799,7 @@ static void file(Service *s, IpcReq *req, IpcResp *resp) {
         IpcBuf *b = out_buf(req, 0);
         if ((uint64_t)size > b->size) size = (int64_t)b->size;
         plat_write_prepare(b->addr, size);
-        ssize_t n = pread(f->fd, (void *)(uintptr_t)b->addr, (size_t)size, off);
+        ssize_t n = pread_guest(f->fd, (void *)(uintptr_t)b->addr, (size_t)size, (uint64_t)off);
         if (strstr(f->path, "savedata")) {
             LOG("[save] read %s off %lld size %lld -> guest %llx\n", f->path, (long long)off, (long long)size, (unsigned long long)b->addr);
         }

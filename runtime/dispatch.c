@@ -237,7 +237,7 @@ void rt_dispatch(Cpu *c) {
 }
 
 // The host function at an HLE address (native.c native_hle_c: the slots are code there)
-HostFn hle_slot_fn(uint64_t pc) {
+__attribute__((visibility("hidden"))) HostFn hle_slot_fn(uint64_t pc) {
     int i = (int)((pc - HLE_BASE) / 16);
     if (i < 0 || i >= hle_count) FATAL("[native] call to HLE slot %d of %d\n", i, hle_count);
     if (hle_slots[i].fn) return hle_slots[i].fn;

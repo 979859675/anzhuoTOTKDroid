@@ -69,6 +69,24 @@ bool menu_is_open(void) { return g_open.load(); }
 extern "C" bool touch_controls_visible(void);  // ui/touch_controls.mm
 extern "C" const char *vk_fg_status(void);      // nvn/vulkan/framegen.c
 extern "C" bool vk_fg_built(void);
+// Frame generation's state (framegen.c, in English) in the menu's language; nothing while it's off (not in the game yet)
+static std::string fg_status_text(const char *s) {
+    if (!strcmp(s, "off")) return "";
+    int n;
+    char b[900], path[512];
+    if (sscanf(s, "generating: %d frame", &n) == 1) {
+        snprintf(b, sizeof b, tr(n > 1 ? "generating: %d frames per game frame" : "generating: %d frame per game frame"), n);
+        return b;
+    }
+    const char *lead = "unavailable: Android doesn't let the app open ", *e = strstr(s, " (no All files access)");
+    if (!strncmp(s, lead, strlen(lead)) && e) {
+        snprintf(path, sizeof path, "%.*s", (int)(e - s - (ptrdiff_t)strlen(lead)), s + strlen(lead));
+        snprintf(b, sizeof b, tr("unavailable: Android doesn't let the app open %s (no All files access): import it with "
+                                 "Import Lossless.dll below, or allow TOTKDroid All files access in Android's settings"), path);
+        return b;
+    }
+    return tr(s);
+}
 extern "C" void touch_controls_draw(ImVec2 display, ImFont *font);
 #endif
 static void set_open(bool open);
@@ -416,6 +434,7 @@ static void init(void) {
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
     io.BackendFlags |= ImGuiBackendFlags_HasGamepad;
     io.IniFilename = NULL;
+    io.ConfigDebugHighlightIdConflicts = false;  // (a message for programmers: not over a player's menu)
     ImFontConfig cfg;
     cfg.OversampleH = 2;
     const char *paths[] = {"/System/Library/Fonts/Avenir Next.ttc", "/System/Library/Fonts/Helvetica.ttc",
@@ -454,7 +473,7 @@ static void init(void) {
         fprintf(stderr, "[ui] the menu's fonts didn't build: ImGui's default font instead\n");
         io.Fonts->Clear();
         g_font = g_font_big = g_menu_font = g_menu_font_big = io.Fonts->AddFontDefault();
-    }
+    } else io.Fonts->ClearInputData();  // (the font files, each face's own copy: a phone's CJK one is ~20 MB, seven faces)
     style_init();
 #ifdef __APPLE__
     ImGui_ImplMetal_Init(dev);
@@ -672,7 +691,8 @@ static void tab_display(void) {
                            "The resolution the motion between frames is measured at: lower is faster, higher looks cleaner. "
                            "Auto: the game's own."))
                 g_settings.lsfg_flow = flv[k];
-            ImGui::TextWrapped("%s", vk_fg_built() ? vk_fg_status() : tr("Not in this build."));
+            std::string fgs = vk_fg_built() ? fg_status_text(vk_fg_status()) : tr("Not in this build.");
+            if (!fgs.empty()) opt_info("Frame generation (LSFG)", "", fgs.c_str());
             if (vk_fg_built()) {  // (a copy in the app's own files: read without All files access; BOTWRecomp e3ccd7a)
                 void launcher_pick_lsfg_dll(void);
                 std::string launcher_lsfg_import_msg(void);
@@ -704,7 +724,7 @@ static void tab_display(void) {
         for (int i = 0; i < NRES; i++) if (res_mode[i] == g_settings.res_mode) ri = i;
         float sx, sy;
         renderer_get_scene_scale(&sx, &sy);
-        char d[640];
+        char d[1280];  // (Russian: 642 bytes before the Dynamic part)
         int n = snprintf(d, sizeof d, tr("How sharp the 3D image is (the HUD is drawn at the Output resolution). Match "
                                          "display: the final image's resolution (your screen's, unless Output resolution is "
                                          "lower). Dynamic: as sharp as your GPU keeps at "
@@ -751,7 +771,7 @@ static void tab_display(void) {
         for (int i = 0; i < 5; i++) if (out_lines[i] == g_settings.out_lines) oi = i;
         float ox, oy;
         renderer_get_scale(&ox, &oy);
-        char od[1280];
+        char od[2048];
         int on = snprintf(od, sizeof od, tr("How many pixels the final image has - the 3D scene once scaled up, and the HUD - before "
                                    "it reaches the screen. Screen: your screen's own, the sharpest. 1080p / 900p / 720p: "
                                    "fewer, scaled up at the very end: the game's last passes and the upscaler cost less "
