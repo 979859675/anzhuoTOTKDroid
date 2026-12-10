@@ -13,8 +13,8 @@
 ## 2. 建数据库（导入现网数据）
 
 1. 宝塔 → 数据库 → 添加数据库：名称 `totk_accounts`，用户 `totk_accounts`，设一个强密码（记下来）。字符集 `utf8mb4`。
-2. 打开 phpMyAdmin，**先选中这个库**，导入仓库里的
-   `peanuts/server/sed_2026-12-10_13-58-20_mysql_data_EH5M3.sql`。
+2. 打开 phpMyAdmin，**先选中这个库**，导入你**本地保存的**现网导出文件
+   `sed_2026-12-10_13-58-20_mysql_data_EH5M3.sql`（已从仓库删除，不进 Git，请从原始备份取）。
    - 这是现网全量导出：全部账号、设备、注册口令和管理员都在里面；表结构已是最新，**不需要任何 migrate**。
    - 导出文件里没有 `USE` 语句，**选对库**再导入即可；MySQL 5.7 的导出 → 8.0 导入，兼容。
 3. 导入后管理员已经存在（不会出现首访设置页），直接用**原管理员账户**登录 `admin.php`。
@@ -31,7 +31,6 @@ server/
   notice.example.json   （公告默认模板，仅供参考）
   config.example.php    （复制成 config.php 再填）
   config.php            （只在服务器上，不进 Git）
-  sed_2026-12-10_13-58-20_mysql_data_EH5M3.sql   （第 2 节导入用）
   public/api.php        （App 访问：/api.php?action=…）
   public/admin.php      （网页后台：/admin.php）
 ```
