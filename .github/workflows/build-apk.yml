@@ -169,8 +169,9 @@ jobs:
           path: ${{ steps.apk.outputs.path }}
           if-no-files-found: error
 
-      - name: Publish the APK as a pre-release (manual run with publish = true)
-        if: github.event_name == 'workflow_dispatch' && inputs.publish
+      - name: Publish the APK as a pre-release
+        # a manual run with publish = true, or a push whose commit message has [publish] in it
+        if: (github.event_name == 'workflow_dispatch' && inputs.publish) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[publish]'))
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: totkdroid-0.5.4-beta-features
