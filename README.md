@@ -2,6 +2,8 @@
 
 **English** | [Português](README.pt-BR.md)
 
+[![Discord](https://img.shields.io/badge/Discord-Mamcjr%20Ports-5865F2?logo=discord&logoColor=white)](https://discord.gg/XvfThEkx8S)
+
 A native port of *The Legend of Zelda: Tears of the Kingdom* (Nintendo Switch, version **1.4.3**) for Android, in
 beta. This is **not emulation**: the game's own ARM64 code runs directly on your phone's CPU, the Switch's system
 is replaced by the runtime, and its graphics (NVN) are translated to Vulkan.
@@ -103,7 +105,7 @@ Current goal: buy a **POCO X7 Pro ($455)**, a test device equipped with a MediaT
   recompilation of Tears of the Kingdom 1.4.3: its attachment-less render pass sizing and scissor handling (interior
   ambient light on cave rocks), 16-bit packed NVN format component ordering (`RGBA4`/`RGB5`/`RGB5A1`/`RGB565` and
   `BGR565`/`BGR5`/`BGR5A1`/`A1BGR5`/`BGRX8`/`BGRA8` for terrain normal and blend maps), `MapPhysicalMemory` preservation
-  of already-mapped pages, and its documented 1.4.3 findings.
+  of already-mapped pages, the touch camera, and its documented 1.4.3 findings.
 - [LASRecompAndroid](https://github.com/mamcjr/LASRecompAndroid), its Android port, and
   [BOTWRecompAndroid](https://github.com/mamcjr/BOTWRecompAndroid) (its README in [docs/botw/](docs/botw/)): the app,
   the phone-side game code build, touch controls, mods, driver compatibility, the Portuguese menus, the Sheikah look and
@@ -127,7 +129,7 @@ Current goal: buy a **POCO X7 Pro ($455)**, a test device equipped with a MediaT
   [Unicorn](https://www.unicorn-engine.org) (GPLv2, built from its source by `android/deps/build_unicorn.sh`),
   [Python](https://www.python.org) (PSF) and [Zig](https://ziglang.org) (MIT) for the phone-side build.
 - [Mesa](https://www.mesa3d.org)'s Turnip driver (MIT), which players load themselves.
-- Fonts: [Baloo 2](https://github.com/EkType/Baloo2) (OFL), DejaVu Sans (Bitstream Vera license). The Android robot
+- Fonts: [Baloo 2](https://github.com/EkType/Baloo2) (OFL), [Karla](https://github.com/googlefonts/karla) (OFL, the menus), DejaVu Sans (Bitstream Vera license). The Android robot
   is reproduced or modified from work created and shared by Google (CC BY 3.0).
 - Made with [Claude Code](https://claude.com/claude-code) (Anthropic).
 

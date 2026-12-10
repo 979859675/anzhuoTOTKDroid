@@ -2,8 +2,10 @@
 #include "i18n.h"
 
 #include <ctype.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 #include <unordered_map>
 
 #include "imgui.h"
@@ -18,6 +20,7 @@
 
 extern "C" {
 #include "../settings.h"
+#include "gb2312_hanzi.inc"   // (the Han glyphs the cheats' names can use: i18n_merge_fonts)
 }
 
 #ifdef __ANDROID__
@@ -113,21 +116,45 @@ std::string ui_upper(const char *s) {
     return t;
 }
 
-void i18n_merge_fonts(ImFontAtlas *atlas, float size_px) {
+#ifdef __ANDROID__
+// A capital's height as a share of the font's size (ImGui's: ascent to descent); 0 when there's no H
+static float cap_share(const unsigned char *data, int off) {
+    stbtt_fontinfo info;
+    int a, d, g, x0, y0, x1, y1;
+    if (off < 0 || !stbtt_InitFont(&info, data, off)) return 0;
+    stbtt_GetFontVMetrics(&info, &a, &d, &g);
+    if (a <= d || !stbtt_FindGlyphIndex(&info, 'H') || !stbtt_GetCodepointBox(&info, 'H', &x0, &y0, &x1, &y1)) return 0;
+    return (float)y1 / (float)(a - d);
+}
+static std::vector<unsigned char> read_file(const char *path) {
+    std::vector<unsigned char> data;
+    FILE *f = fopen(path, "rb");
+    if (!f) return data;
+    fseek(f, 0, SEEK_END);
+    long size = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (size > 0) data.resize((size_t)size);
+    if (!data.empty() && fread(data.data(), 1, data.size(), f) != data.size()) data.clear();
+    fclose(f);
+    return data;
+}
+#endif
+
+// The menu font's merge, shared by the menus (their language's table) and the overlay (Simplified Chinese).
+static void merge_fonts_for(const Table *t, ImVector<ImWchar> &ranges, bool all_hanzi, ImFontAtlas *atlas, float size_px,
+                           const char *base) {
 #ifdef __ANDROID__
     // The shipped Baloo 2 has Latin only: Russian, Japanese, Korean and Chinese come from the phone's own fonts, merged
     // into the font just added, with the glyphs the menu language's table uses (a few hundred, not whole scripts: the
     // atlas stays small)
-    const Table *t = menu_table();
-    if (!t) return;
     const char *code = t->code;
     bool cjk = !strcmp(code, "ja") || !strcmp(code, "ko") || !strncmp(code, "zh", 2);
     if (!cjk && strcmp(code, "ru")) return;
-    static ImVector<ImWchar> ranges;
     if (ranges.empty()) {
         ImFontGlyphRangesBuilder b;
         for (size_t i = 0; i < t->n; i++) b.AddText(t->rows[i][1]);
         b.AddText("0123456789 %.,:;!?()[]/-+x");
+        if (all_hanzi && !strncmp(code, "zh", 2)) b.AddRanges(gb2312_hanzi_ranges);   // (the cheats' names: any Chinese text, as the file has it)
         b.BuildRanges(&ranges);
     }
     // Candidates, the language's own first: Xiaomi's MiSans (HyperOS), then Google's NotoSansCJK collection (Japanese,
@@ -148,23 +175,19 @@ void i18n_merge_fonts(ImFontAtlas *atlas, float size_px) {
     int probe = !strcmp(code, "ja") ? 0x3042 : !strcmp(code, "ko") ? 0xD55C : cjk ? 0x4E2D : 0x042F;
     static int chosen = -2;  // (the same for every size: checked once)
     static const char *chosen_path;
+    static float chosen_cap;  // (its cap_share)
     if (chosen == -2) {
         chosen = -1;
         for (size_t i = 0; i < n && chosen < 0; i++) {
-            FILE *f = *list[i] ? fopen(list[i], "rb") : NULL;  // (a missing file is an assertion in ImGui)
-            if (!f) continue;
-            std::vector<unsigned char> data;
-            fseek(f, 0, SEEK_END);
-            long size = ftell(f);
-            fseek(f, 0, SEEK_SET);
-            if (size > 0) data.resize((size_t)size);
-            bool read = size > 0 && fread(data.data(), 1, data.size(), f) == data.size();
-            fclose(f);
+            if (!*list[i] || access(list[i], R_OK) != 0) continue;  // (a missing file is an assertion in ImGui)
+            std::vector<unsigned char> data = read_file(list[i]);
+            bool read = !data.empty();
             int fno = strstr(list[i], ".ttc") ? face : 0, off = read ? stbtt_GetFontOffsetForIndex(data.data(), fno) : -1;
             stbtt_fontinfo info;
             if (off >= 0 && stbtt_InitFont(&info, data.data(), off) && stbtt_FindGlyphIndex(&info, probe) != 0) {
                 chosen = fno;
                 chosen_path = list[i];
+                chosen_cap = cap_share(data.data(), off);
             } else {
                 fprintf(stderr, "[ui] menus in %s: %s can't be used\n", code, list[i]);
             }
@@ -177,14 +200,57 @@ void i18n_merge_fonts(ImFontAtlas *atlas, float size_px) {
         const char *const path = chosen_path;
         cfg.OversampleH = 1;  // (big CJK glyph sets: half the atlas of the default 2)
         cfg.PixelSnapH = true;
-        // (Baloo 2 runs small for its size: the system fonts at ~60% of it match its letters' height)
-        atlas->AddFontFromFileTTF(path, size_px * 0.6f, &cfg, ranges.Data);
+        // (Baloo 2 runs small for its size: the system fonts at ~60% of it match its letters' height. Another base: by
+        // the two fonts' capitals - the menu's Karla took the same 60%, its Latin words were much bigger than the rest)
+        float scale = 0.6f;
+        if (base && chosen_cap > 0) {
+            std::vector<unsigned char> b = read_file(base);
+            float cap = b.empty() ? 0 : cap_share(b.data(), stbtt_GetFontOffsetForIndex(b.data(), 0));
+            if (cap > 0) scale = fminf(fmaxf(cap / chosen_cap, 0.6f), 1.5f);
+        }
+        atlas->AddFontFromFileTTF(path, size_px * scale, &cfg, ranges.Data);
         static bool logged;
-        if (!logged) logged = true, fprintf(stderr, "[ui] menus in %s: glyphs from %s\n", code, path);
+        if (!logged) logged = true, fprintf(stderr, "[ui] menus in %s: glyphs from %s (capitals %.3f)\n", code, path, chosen_cap);
         return;
     }
     fprintf(stderr, "[ui] menus in %s: no system font with its letters\n", code);
 #else
+    (void)t, (void)ranges, (void)all_hanzi, (void)atlas, (void)size_px, (void)base;
+#endif
+}
+
+void i18n_merge_fonts(ImFontAtlas *atlas, float size_px, const char *base) {
+#ifdef __ANDROID__
+    static ImVector<ImWchar> ranges;  // (the menu language's table: the atlas's ranges, built once)
+    if (const Table *t = menu_table()) merge_fonts_for(t, ranges, true, atlas, size_px, base);
+#else
+    (void)atlas, (void)size_px, (void)base;
+#endif
+}
+
+void i18n_merge_overlay_font(ImFontAtlas *atlas, float size_px) {
+#ifdef __ANDROID__
+    // the overlay's Chinese whatever the menus' language: its own table, not the whole Han set (the atlas stays small)
+    static ImVector<ImWchar> ranges;
+    static const Table zh = TABLE("zh-Hans", kZhHans);
+    merge_fonts_for(&zh, ranges, false, atlas, size_px, nullptr);
+#else
     (void)atlas, (void)size_px;
+#endif
+}
+
+// The overlay's text: Simplified Chinese whatever the menus' language (anything not in the table shown as written)
+const char *tr_zh(const char *en) {
+#ifdef __ANDROID__
+    if (!en || !*en) return en;
+    static const auto *map = [] {
+        auto *m = new std::unordered_map<std::string, const char *>();
+        for (const auto &r : kZhHans) m->emplace(r[0], r[1]);
+        return m;
+    }();
+    auto it = map->find(en);
+    return it == map->end() ? en : it->second;
+#else
+    return en;
 #endif
 }

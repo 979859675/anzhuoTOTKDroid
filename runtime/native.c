@@ -14,13 +14,16 @@
 // g_native_tab (native_gate.S). Everything the runtime does with a Cpu (kernel.c, services, NVN) is unchanged.
 #if defined(__aarch64__) && defined(__ANDROID__)
 #include <errno.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 
 #include <pthread.h>
 
+#include "cheats.h"
 #include "hle.h"
+#include "hle/cam_direct.h"
 #include "kernel.h"
 #include "rt.h"
 #include "settings.h"
@@ -95,9 +98,11 @@ void native_call(Cpu *c, uint64_t addr) {
 // ---- the gates' C side (on the host stack; c holds the guest's registers)
 void native_svc_c(Cpu *c, uint32_t imm) { rt_svc(c, imm, c->x[30]); }
 
-HostFn hle_slot_fn(uint64_t pc);  // dispatch.c
+// (hidden: called for every call into the runtime, and a call through the PLT costs ~1% of the game's threads;
+// the unwind flag is checked in place, rt_unwind_point's own test only matters while a reboot stops the threads)
+__attribute__((visibility("hidden"))) HostFn hle_slot_fn(uint64_t pc);  // dispatch.c
 void native_hle_c(Cpu *c, uint32_t i) {
-    rt_unwind_point();
+    if (__builtin_expect(g_rt_unwind, 0)) rt_unwind_point();
     HostFn f = hle_slot_fn(HLE_BASE + 16ull * i);
     f(c);
 }
@@ -164,6 +169,54 @@ static uint64_t stub_tls(uint32_t *s, uint64_t at, uint64_t site, int n, int off
     s[17] = 0xD503201Fu;                                        // nop (the literal 8-aligned)
     memcpy(&s[18], &(uint64_t){(uint64_t)(uintptr_t)g_native_tab}, 8);
     return 80;
+}
+
+// ---- the Switch's tick rate. The game counts the system counter at 19.2 MHz (the sdk reads it inline, svc
+// GetSystemTick answers it: rt_ticks). Snapdragon's counter runs at that rate, MediaTek's at 13 MHz (POCO X8 Pro Max's
+// Dimensity, 2026-11-13 log): read as they are, every span the game measured came out 0.68 of its length. Where the
+// counter's rate differs, each read is scaled to 19.2 MHz (counter x g_tick_mul >> 32) and cntfrq_el0 answers 19.2 MHz,
+// as MKWDroid's guest_ticks does on its own clock. LARECOMP_TICK_HZ=<Hz> (a test): take the counter for that rate and
+// scale with it, 19200000 included (the scaling path, with no change of rate).
+#define SWITCH_HZ 19200000ull
+#define MRS_CNTFRQ 0xD53BE000u
+static uint64_t g_tick_mul;  // (0: read as they are)
+static void tick_init(void) {
+    uint64_t f;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
+    const char *e = getenv("LARECOMP_TICK_HZ");
+    bool forced = e && strtoull(e, NULL, 0) > 0;
+    if (forced) f = strtoull(e, NULL, 0);
+    g_tick_mul = forced || (f && f != SWITCH_HZ) ? (uint64_t)(((__uint128_t)SWITCH_HZ << 32) / (f ? f : SWITCH_HZ)) : 0;
+    LOG("[native] the game's code runs on the CPU (counter %llu Hz%s%s)\n", (unsigned long long)f,
+        f == SWITCH_HZ ? ", as the Switch's" : ": not the Switch's 19.2 MHz - its reads are scaled to it",
+        forced ? ", LARECOMP_TICK_HZ" : "");
+}
+// mrs xN, cntpct_el0 / cntvct_el0 -> the counter scaled: xN = (cntvct x mul) >> 32 (three temporaries, none of them xN)
+static uint64_t stub_cnt(uint32_t *s, uint64_t at, uint64_t site, int n) {
+    int t[3], k = 0;
+    for (int r = 14; r <= 17 && k < 3; r++)
+        if (r != n) t[k++] = r;
+    int a = t[0], b = t[1], c = t[2];
+    s[0] = enc_stp_pre(a, b, SP, -32);
+    s[1] = enc_str(c, SP, 16);
+    s[2] = MRS_CNTVCT | a;                                       // mrs xa, cntvct_el0
+    s[3] = enc_ldr_lit(b, at + 12, at + 40);                     // ldr xb, =mul
+    s[4] = 0x9BC07C00u | (b << 16) | (a << 5) | c;               // umulh xc, xa, xb
+    s[5] = 0x9B007C00u | (b << 16) | (a << 5) | a;               // mul xa, xa, xb
+    s[6] = 0x93C00000u | (a << 16) | (32 << 10) | (c << 5) | n;  // extr xN, xc, xa, #32
+    s[7] = enc_ldr(c, SP, 16);
+    s[8] = enc_ldp_post(a, b, SP, 32);
+    s[9] = enc_b(at + 36, site + 4);
+    memcpy(&s[10], &g_tick_mul, 8);
+    return 48;
+}
+// mrs xN, cntfrq_el0 -> xN = 19200000 (the rate the scaled reads count at)
+static uint64_t stub_frq(uint32_t *s, uint64_t at, uint64_t site, int n) {
+    s[0] = 0xD2800000u | ((uint32_t)(SWITCH_HZ & 0xFFFF) << 5) | n;          // movz xN, #0xf800
+    s[1] = 0xF2A00000u | ((uint32_t)(SWITCH_HZ >> 16) << 5) | n;             // movk xN, #0x124, lsl #16
+    s[2] = enc_b(at + 8, site + 4);
+    s[3] = 0xD503201Fu;
+    return 16;
 }
 
 // ---- the game's fixes (tools/patches.py, the same ones at the same addresses: there they are C in place of one
@@ -243,7 +296,32 @@ void rt_cutscene_tick(int which);  // nvn/objects.c: a cutscene function's entry
 static int fix_cutscene0(Cpu *c) { (void)c; rt_cutscene_tick(0); return 0; }
 static int fix_cutscene1(Cpu *c) { (void)c; rt_cutscene_tick(1); return 0; }
 static int fix_cutscene2(Cpu *c) { (void)c; rt_cutscene_tick(2); return 0; }
-static int fix_cutscene3(Cpu *c) { (void)c; rt_cutscene_tick(3); return 0; }
+// Mark 3 is the update of the scripted camera animation action (ExecuteCameraMoveCameraAnimationInstructions, x0):
+// it counts only while the action has instructions ([x0 + 0x20]) and isn't done yet ([x0 + 0x18] bit 31), and the
+// store that marks it done (main+0xa5a670, str w10, [x19, #0x18]) ends the 30 fps hold right away instead of 200 ms
+// later - totk-android's admission and completion rule (MacNativeGames' FPS60 hardening, MIT).
+// LARECOMP_CUTSCENE_EXIT=0: every mark 3 call counts, and the hold ends 200 ms after the last, as before.
+void rt_cutscene_done(void);  // nvn/objects.c
+static int cutscene_exit_on(void) {
+    static int on = -1;
+    if (on < 0) on = !getenv("LARECOMP_CUTSCENE_EXIT") || atoi(getenv("LARECOMP_CUTSCENE_EXIT"));
+    return on;
+}
+static int fix_cutscene3(Cpu *c) {  // ldr x8, [x0, #0x20]
+    if (cutscene_exit_on()) {
+        uint64_t a = c->x[0], instr;
+        uint32_t flags;
+        memcpy(&instr, (const void *)(uintptr_t)(a + 0x20), 8);
+        memcpy(&flags, (const void *)(uintptr_t)(a + 0x18), 4);
+        if (!instr || (flags & 0x80000000u)) return 0;
+    }
+    rt_cutscene_tick(3);
+    return 0;
+}
+static int fix_camera_done(Cpu *c) {  // str w10, [x19, #0x18] (bit 31 set: the action is over)
+    if (cutscene_exit_on() && ((uint32_t)c->x[10] & 0x80000000u)) rt_cutscene_done();
+    return 0;
+}
 uint32_t rt_interval_pick(uint32_t game);
 static int fix_interval_pick(Cpu *c) { c->x[21] = rt_interval_pick((uint32_t)c->x[21]); return 0; }  // mov w8, #0x3c
 // Free aspect: the four places 1.4.3 hands an aspect ratio to a camera's perspective projection (sead's +0xb0), the
@@ -263,6 +341,454 @@ static int fix_aspect_view(Cpu *c) { vset(c, 0, rt_widen_aspect(vget(c, 0) / vge
 // real time - a measured step's remainder in (0, FLT_EPSILON] kept weapon, shield and bow changes locked until a load.
 bool rt_realtime(void);  // nvn/objects.c
 static int fix_cooldown(Cpu *c) { if (!rt_realtime()) return 0; c->v[1] = 0; return 3; }  // movi v1.2s, #0x34, lsl #24
+// Optional rendering reductions, after totk-android's "opt-in game rendering reductions" (games/totk/runtime/
+// game_patches_v143.c, MIT, Copyright (c) 2026 MacNativeGames contributors; NOTICE.md) - the same sites, as hooks here:
+//  - the shadow map's size: main+0x6835a4 (fcvtzs w11, s18: the size from the distance) takes a fixed one, and its width
+//    modulation (+0x6835a8 ..) is skipped to +0x683604, where the original rounding and packing go on;
+//  - the game's own FXAA: its effective flag's store (main+0x586944, strb w9, [x0, #0x18c]) stores 0;
+//  - the render camera's far plane: main+0x628c30 (ldr s0, [x19, #0x138]) loads min(far, cap) and keeps it there.
+// rt_render_opts (nvn/objects.c: the settings, LARECOMP_SHADOW_RES / LARECOMP_GAME_FXAA / LARECOMP_FAR_CLAMP) says which.
+// Opt-in native shadow cascade stabilization & quality floor (TOTK 1.4.3):
+//  - main+0x6835a4: bypasses dynamic camera-height shadow map shrink and enforces LARECOMP_SHADOW_QUALITY
+//    (default 0 = off; e.g. 896 clamps to [512..1536] unless LARECOMP_SHADOW_QUALITY_UNCLAMPED=1). Explicit low-res
+//    LARECOMP_SHADOW_RES=288/256 takes precedence.
+//  - main+0x6836a8 / main+0x683724 / main+0x0c40f0: opt-in uniform Ortho mode & texel-snapped c0 bounds
+//    (LARECOMP_SHADOW_STABLE=1, default 0; LARECOMP_SHADOW_FORCE_ORTHO=1, default 0).
+void rt_render_opts(int *shadow, int *fxaa, float *far_cap);
+static int shadow_stable_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("LARECOMP_SHADOW_STABLE");
+        on = e && atoi(e) != 0;
+    }
+    return on;
+}
+static int shadow_force_ortho_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("LARECOMP_SHADOW_FORCE_ORTHO");
+        on = e && atoi(e) != 0;
+    }
+    return on;
+}
+static int shadow_quality_target(void) {
+    static int q = -1;
+    if (q < 0) {
+        const char *e = getenv("LARECOMP_SHADOW_QUALITY");
+        int v = e && *e ? atoi(e) : 0;
+        if (v <= 0) {
+            q = 0;
+        } else {
+            int unclamped = getenv("LARECOMP_SHADOW_QUALITY_UNCLAMPED") && atoi(getenv("LARECOMP_SHADOW_QUALITY_UNCLAMPED")) != 0;
+            if (v < 512) v = 512;
+            if (!unclamped && v > 1536) v = 1536;
+            q = (v + 7) & ~7;
+        }
+    }
+    return q;
+}
+static inline bool native_in_guest(uint64_t addr, uint64_t size) {
+    return addr >= GUEST_LO && addr <= GUEST_HI && size <= GUEST_HI - addr;
+}
+static int fix_shadow_size(Cpu *c) {  // fcvtzs w11, s18
+    int shadow, fxaa;
+    float far_cap;
+    rt_render_opts(&shadow, &fxaa, &far_cap);
+    if (shadow) {
+        static int n;
+        if (n < 4) n++, LOG("[totk] shadow map %d instead of the game's %d\n", shadow, (int)vget(c, 18));
+        c->x[11] = (uint32_t)shadow;
+        return 1;  // (on at +0x683604)
+    }
+    int target = shadow_quality_target();
+    if (target > 0) {
+        static int n;
+        if (n < 4) n++, LOG("[totk] shadow map %d (fixed, game wanted %d)\n", target, (int)vget(c, 18));
+        c->x[11] = (uint32_t)target;
+        return 1;  // (on at +0x683604)
+    }
+    return 0;
+}
+static int fix_shadow_mode_c0(Cpu *c) {  // str w17, [x18, #0x68]
+    if (!shadow_stable_on()) return 0;
+    static int logged;
+    if (!logged) {
+        logged = 1;
+        LOG("[totk] shadow cascade 0 mode %u -> 1 (uniform Ortho)\n", (uint32_t)c->x[17]);
+    }
+    uint64_t v = 1;
+    c->x[17] = v;
+    memcpy((void *)(uintptr_t)(c->sp - 40), &v, 8);  // (the stub gives x17 back from its frame, after x16)
+    return 0;
+}
+static int fix_shadow_mode_cn(Cpu *c) {  // str w24, [x7, #0x68]
+    if (!shadow_force_ortho_on()) return 0;
+    static int logged;
+    if (!logged) {
+        logged = 1;
+        LOG("[totk] shadow cascades 1..3 mode %u -> 1 (forced uniform Ortho)\n", (uint32_t)c->x[24]);
+    }
+    c->x[24] = 1;
+    return 0;
+}
+static int fix_shadow_snap(Cpu *c) {  // cmp w25, #2 (main+0x0c40f0)
+    if (!shadow_stable_on() || (uint32_t)c->x[25] != 1u) return 0;
+    float min_x = vget(c, 6), max_x = vget(c, 5), min_y = vget(c, 4), max_y = vget(c, 2);
+    uint32_t W = (uint32_t)c->x[21];
+    float w = max_x - min_x, h = max_y - min_y;
+    if (!(w > 0.01f && h > 0.01f && w < 100000.0f && h < 100000.0f &&
+          isfinite(w) && isfinite(h) && isfinite(min_x) && isfinite(min_y) &&
+          W >= 64u && W <= 4096u))
+        return 0;
+
+    typedef struct { uint64_t ptr; float locked_d; int shrink_cnt; } SnapSlot;
+    static SnapSlot slots[16];
+    static int next_evict, nlog;
+    static pthread_mutex_t snap_lock = PTHREAD_MUTEX_INITIALIZER;
+
+    uint64_t ptr = c->x[19];
+    float need = fmaxf(w, h);
+    float D = 0.0f;
+
+    pthread_mutex_lock(&snap_lock);
+    SnapSlot *s = NULL;
+    for (int i = 0; i < 16; i++) {
+        if (slots[i].ptr == ptr) { s = &slots[i]; break; }
+        if (!slots[i].ptr && !s) s = &slots[i];
+    }
+    if (!s) {
+        s = &slots[next_evict];
+        next_evict = (next_evict + 1) & 15;
+        s->locked_d = 0.0f;
+        s->shrink_cnt = 0;
+    }
+    s->ptr = ptr;
+    if (s->locked_d <= 0.0f || need > s->locked_d) {
+        s->locked_d = need * 1.04f;
+        s->shrink_cnt = 0;
+    } else if (need < s->locked_d * 0.72f) {
+        if (++s->shrink_cnt >= 45) {
+            s->locked_d = need * 1.04f;
+            s->shrink_cnt = 0;
+        }
+    } else {
+        s->shrink_cnt = 0;
+    }
+    D = s->locked_d;
+    bool should_log = (nlog < 6);
+    if (should_log) nlog++;
+    pthread_mutex_unlock(&snap_lock);
+
+    float texel = D / (float)W;
+    float cx = floorf((0.5f * (min_x + max_x)) / texel + 0.5f) * texel;
+    float cy = floorf((0.5f * (min_y + max_y)) / texel + 0.5f) * texel;
+    float half_d = 0.5f * D;
+    vset(c, 6, cx - half_d);
+    vset(c, 5, cx + half_d);
+    vset(c, 4, cy - half_d);
+    vset(c, 2, cy + half_d);
+    vset(c, 17, D);
+    vset(c, 16, D);
+
+    if (should_log) {
+        LOG("[totk] shadow snap: cascade %llx W=%u raw=%.1fx%.1f -> D=%.1f m (texel=%.3f m)\n",
+            (unsigned long long)ptr, W, w, h, D, texel);
+    }
+    return 0;
+}
+static int fix_game_fxaa(Cpu *c) {  // strb w9, [x0, #0x18c]
+    int shadow, fxaa;
+    float far_cap;
+    rt_render_opts(&shadow, &fxaa, &far_cap);
+    if (fxaa) return 0;
+    *(uint8_t *)(uintptr_t)(c->x[0] + 0x18c) = 0;
+    return 3;
+}
+// Opt-in distance-aware near plane (LARECOMP_NEAR_MIN=<m>, default 0 = off): pushes 3D world near plane
+// on distant third-person / telephoto / sky views for higher D32_SFLOAT depth precision while keeping 0.10 m close up
+// and in dialogue. Opt-in switches: LARECOMP_NEAR_MIN (default 0.0, e.g. 0.22), LARECOMP_NEAR_ZOOM (0.40),
+// LARECOMP_NEAR_SKY (0.90), LARECOMP_NEAR_DIST_LO (2.40), LARECOMP_NEAR_DIST_HI (3.80), LARECOMP_NEAR_SKY_LO (5.00),
+// LARECOMP_NEAR_SKY_HI (7.50).
+bool widescreen_talk(void);  // hle/widescreen.c
+static int fix_near_plane(Cpu *c) {  // ldr s0, [x19, #0x134]
+    static float near_far = -1.0f, near_zoom = -1.0f, near_sky = -1.0f;
+    static float dist_lo = -1.0f, dist_hi = -1.0f, sky_lo = -1.0f, sky_hi = -1.0f;
+    if (near_far < 0.0f) {
+        const char *e = getenv("LARECOMP_NEAR_MIN");
+        near_far = e ? (float)atof(e) : 0.0f;
+        const char *ez = getenv("LARECOMP_NEAR_ZOOM");
+        near_zoom = ez ? (float)atof(ez) : near_far;  // (unless given: no further than LARECOMP_NEAR_MIN)
+        if (near_zoom < near_far) near_zoom = near_far;
+        const char *ek = getenv("LARECOMP_NEAR_SKY");
+        near_sky = ek ? (float)atof(ek) : near_far;
+        if (near_sky < near_far) near_sky = near_far;
+        const char *elo = getenv("LARECOMP_NEAR_DIST_LO");
+        dist_lo = elo ? (float)atof(elo) : 2.40f;
+        const char *ehi = getenv("LARECOMP_NEAR_DIST_HI");
+        dist_hi = ehi ? (float)atof(ehi) : 3.80f;
+        if (dist_hi < dist_lo) dist_hi = dist_lo;
+        const char *klo = getenv("LARECOMP_NEAR_SKY_LO");
+        sky_lo = klo ? (float)atof(klo) : 5.00f;
+        const char *khi = getenv("LARECOMP_NEAR_SKY_HI");
+        sky_hi = khi ? (float)atof(khi) : 7.50f;
+        if (sky_hi < sky_lo) sky_hi = sky_lo;
+    }
+    if (near_far <= 0.0f) return 0;
+    float near_v, far_v, fovy;
+    memcpy(&near_v, (const void *)(uintptr_t)(c->x[19] + 0x134), 4);
+    memcpy(&far_v, (const void *)(uintptr_t)(c->x[19] + 0x138), 4);
+    memcpy(&fovy, (const void *)(uintptr_t)(c->x[19] + 0x13c), 4);
+    float near_cap = fmaxf(near_zoom, near_sky);
+    if (!(far_v >= 1000.0f && near_v >= 0.04f && near_v < near_cap && fovy > 0.05f && fovy < 2.5f)) return 0;
+    if (widescreen_talk() || fovy < 0.42f) return 0;
+    uint64_t wrap = 0, cam = 0;
+    if (!native_in_guest(c->x[19] + 0x18, 8)) return 0;
+    memcpy(&wrap, (const void *)(uintptr_t)(c->x[19] + 0x18), 8);
+    if (!wrap || !native_in_guest(wrap + 8, 8)) return 0;
+    memcpy(&cam, (const void *)(uintptr_t)(wrap + 8), 8);
+    if (!cam || !native_in_guest(cam + 0x38, 24)) return 0;
+    float pos[3], at[3];
+    memcpy(pos, (const void *)(uintptr_t)(cam + 0x38), 12);
+    memcpy(at,  (const void *)(uintptr_t)(cam + 0x44), 12);
+    float dx = pos[0] - at[0], dy = pos[1] - at[1], dz = pos[2] - at[2];
+    float cam_dist = sqrtf(dx * dx + dy * dy + dz * dz);
+    if (!isfinite(cam_dist) || cam_dist <= dist_lo || cam_dist > 500.0f) return 0;
+    float td = (cam_dist >= dist_hi || dist_hi <= dist_lo) ? 1.0f : (cam_dist - dist_lo) / (dist_hi - dist_lo);
+    td = td * td * (3.0f - 2.0f * td);
+    float target = near_v + (near_far - near_v) * td;
+    if (fovy < 0.55f && near_zoom > near_far && cam_dist >= 3.50f) {
+        float tz = (0.55f - fovy) / 0.13f;
+        if (tz > 1.0f) tz = 1.0f;
+        tz = tz * tz * (3.0f - 2.0f * tz);
+        float ztarget = near_far + (near_zoom - near_far) * tz;
+        target = near_v + (ztarget - near_v) * td;
+    }
+    if (cam_dist > sky_lo && near_sky > target) {
+        float ts = (cam_dist >= sky_hi || sky_hi <= sky_lo) ? 1.0f : (cam_dist - sky_lo) / (sky_hi - sky_lo);
+        ts = ts * ts * (3.0f - 2.0f * ts);
+        float starget = target + (near_sky - target) * ts;
+        if (starget > target) target = starget;
+    }
+    if (near_v >= target - 0.005f) return 0;
+    static int nlog;
+    static float last_logged = -1.0f;
+    if (nlog < 20 && (last_logged < 0.0f || target - last_logged > 0.15f || last_logged - target > 0.15f)) {
+        nlog++;
+        last_logged = target;
+        LOG("[totk] near plane %.2f -> %.2f m (cam_dist %.2f m, far %.0f m, fovy %.1f deg)\n",
+            near_v, target, cam_dist, far_v, fovy * 57.29578f);
+    }
+    vset(c, 0, target);
+    return 3;
+}
+static int fix_far_clamp(Cpu *c) {  // ldr s0, [x19, #0x138]
+    int shadow, fxaa;
+    float far_cap, far;
+    rt_render_opts(&shadow, &fxaa, &far_cap);
+    if (far_cap <= 0) return 0;
+    memcpy(&far, (const void *)(uintptr_t)(c->x[19] + 0x138), 4);
+    if (far > far_cap) {
+        static int n;
+        if (n < 4) n++, LOG("[totk] far plane %.0f m capped at %.0f\n", far, far_cap);
+        far = far_cap, memcpy((void *)(uintptr_t)(c->x[19] + 0x138), &far, 4);
+    }
+    vset(c, 0, far);
+    return 3;
+}
+// Frame controller hysteresis (totk-android's patch_fps60_hysteresis, MIT, MacNativeGames' controller analysis; its
+// TOTK_FPS60_HYSTERESIS): the game's frame-interval controller (main+0x2db174) counts the over-budget frames in a row in
+// [x20 + 0x48] and raises the interval (60 -> 30) once the count reaches its limit [x20 + 0x10] (2 in the game: the third
+// late frame in a row); then a cooldown [x20 + 0x14] (6) must pass before it tries to lower it again. Three loads of
+// those words become constants: the limit 6 (the interval goes up on the seventh late frame in a row) at +0x2db2b8, and the
+// cooldown 2 at +0x2db354 / +0x2db3f0. None of these sites is one of the 60 fps fixes' (+0x2db204 / 22c / 238 / 340 / 34c): the
+// lowest interval (w8 = 1) and the pick are theirs and aren't read here, so both go together. Where the game's pick matters:
+// whenever the 60 fps fixes are on (rt_fps60: Frame rate Auto, 60, 40 / 45). Video > "Hold 60 fps through short dips", off
+// by default (LARECOMP_FPS60_HYSTERESIS=0 / 1 overrides it): totk-android found it neutral to better on an 8 Elite but
+// worse on another chip (p95 +4-5 ms).
+static int hysteresis_on(void) {
+    static int env = -2;
+    if (env == -2) {
+        const char *e = getenv("LARECOMP_FPS60_HYSTERESIS");
+        env = e && *e ? atoi(e) != 0 : -1;
+        if (env >= 0) LOG("[totk] LARECOMP_FPS60_HYSTERESIS=%d\n", env);
+    }
+    return (env >= 0 ? env > 0 : g_settings.fps60_hysteresis) && rt_fps60();  // (read each time: the menu's switch applies at once)
+}
+static int fix_hyst_limit(Cpu *c) {  // ldr w12, [x20, #0x10]
+    if (!hysteresis_on()) return 0;
+    c->x[12] = 6;
+    return 3;
+}
+static int fix_hyst_cooldown12(Cpu *c) {  // ldr w12, [x20, #0x14]
+    if (!hysteresis_on()) return 0;
+    c->x[12] = 2;
+    return 3;
+}
+static int fix_hyst_cooldown9(Cpu *c) {  // ldr w9, [x20, #0x14]
+    if (!hysteresis_on()) return 0;
+    c->x[9] = 2;
+    return 3;
+}
+// Shadow caps, opt-in (totk-android's patch_shadow_cascades / patch_point_shadows, MIT, MacNativeGames; its
+// TOTK_SHADOW_CASCADES / TOTK_POINT_SHADOWS): each directional cascade and each shadowed point light is a set of caster
+// passes the drawing thread records, so fewer take CPU off it, at a cost in shadow coverage / pop.
+//  - cascades: the game's shadow update has the configured count in w15 and the active one in w16 when every path has
+//    joined at main+0x6834fc; main+0x683500 (mov w6, #0xbb0, run after the hook) is where both go down to N (1..3), before they
+//    are published (+0x683504 .., the descriptor count at +0x68362c, the split loop). w16 is the stub's (x16 / x17 come back
+//    from its frame, [guest sp - 48]), so its new value goes there as well. Read every time (applies at once);
+//    LARECOMP_SHADOW_CASCADES=<0..3> over the Video tab's choice.
+//  - point shadows: the light system sizes its pool of point shadows with the setting's budget (main+0xb866b4, ldr w1, [x0]:
+//    the accessor's result, the game's own count): min(budget, N) there, never more than the game's. Read when the pool is made
+//    (the game's lights set up): a change comes with the next one. LARECOMP_POINT_SHADOWS=<0..64>: N (0: the game's).
+static int shadow_cap_env(const char *name, int *cache) {
+    if (*cache == -2) {
+        const char *e = getenv(name);
+        *cache = e && *e ? atoi(e) : -1;
+    }
+    return *cache;
+}
+static int fix_shadow_cascades(Cpu *c) {  // mov w6, #0xbb0
+    static int env = -2;
+    int e = shadow_cap_env("LARECOMP_SHADOW_CASCADES", &env);
+    int n = e >= 0 ? e : g_settings.shadow_cascades;
+    if (n < 1 || n > 3) return 0;
+    int32_t w15 = (int32_t)c->x[15], w16 = (int32_t)c->x[16];
+    if (w15 <= n && w16 <= n) return 0;
+    static int logged;
+    if (logged < 4) logged++, LOG("[totk] shadow cascades %d / %d capped at %d\n", (int)w15, (int)w16, n);
+    if (w15 > n) c->x[15] = (uint32_t)n;
+    if (w16 > n) {
+        uint64_t v = (uint32_t)n;
+        c->x[16] = v;
+        memcpy((void *)(uintptr_t)(c->sp - 48), &v, 8);  // (the stub gives x16 back from its frame)
+    }
+    return 0;
+}
+static int fix_point_shadows(Cpu *c) {  // ldr w1, [x0]
+    static int env = -2;
+    int e = shadow_cap_env("LARECOMP_POINT_SHADOWS", &env);
+    int n = e >= 0 ? e : g_settings.point_shadows;
+    if (n < 1 || n > 64) return 0;
+    int32_t budget;
+    memcpy(&budget, (const void *)(uintptr_t)c->x[0], 4);
+    if (budget <= n) return 0;
+    static int logged;
+    if (logged < 4) logged++, LOG("[totk] point light shadows %d capped at %d\n", (int)budget, n);
+    c->x[1] = (uint32_t)n;
+    return 3;
+}
+extern uint64_t renderer_present_count(void);
+// Far-cascade shadow caster culling (opt-in via LARECOMP_SHADOW_CULL_SCALE=<f>, default 0 = off).
+static int fix_shadow_cull_far(Cpu *c) {
+    static float scale = -1.0f, floor_c[3];
+    if (scale < 0.0f) {
+        const char *e = getenv("LARECOMP_SHADOW_CULL_SCALE");
+        scale = e && *e ? (float)atof(e) : 0.0f;
+        const char *e1 = getenv("LARECOMP_SHADOW_CULL_C1");
+        const char *e2 = getenv("LARECOMP_SHADOW_CULL_C2");
+        const char *e3 = getenv("LARECOMP_SHADOW_CULL_C3");
+        floor_c[0] = (e1 && *e1) ? (float)atof(e1) : 0.35f;
+        floor_c[1] = (e2 && *e2) ? (float)atof(e2) : 1.40f;
+        floor_c[2] = (e3 && *e3) ? (float)atof(e3) : 4.00f;
+    }
+    if (scale <= 0.0f) return 0;
+    uint64_t ci = c->x[7];  // 0 -> cascade 1, 1 -> cascade 2, 2 -> cascade 3
+    float orig = vget(c, 7);
+    if (!(orig > 0.0f) || ci > 2) return 0;
+    float target = floor_c[ci] * scale;
+    float scaled = orig > target ? orig : target;
+    memcpy((void *)(uintptr_t)(c->x[6] + ci * 4), &scaled, 4);
+    static uint32_t logged_mask;
+    if (!(logged_mask & (1u << ci))) {
+        logged_mask |= (1u << ci);
+        LOG("[totk] shadow cull c%llu: %.4f -> %.4f\n", (unsigned long long)(ci + 1), orig, scaled);
+    }
+    return 3;  // skip original str s7 (do not mutate s7 across loop iterations)
+}
+// Opt-in Cubemap/LightProbe scheduler throttle (LARECOMP_CUBEMAP_DIV=<N>, default 0 = off).
+static int fix_cubemap_throttle(Cpu *c) {
+    static int div = -1;
+    if (div < 0) {
+        const char *e = getenv("LARECOMP_CUBEMAP_DIV");
+        div = e && *e ? atoi(e) : 0;
+        if (div > 24) div = 24;
+    }
+    if (div <= 1) return 0;
+    uint8_t en = *(const uint8_t *)(uintptr_t)(c->x[8] + 0x530);
+    if (!en) return 0;
+    static uint64_t last_mgr, last_pf, calls, warmup_left = 180;
+    uint64_t pf = renderer_present_count();
+    if (c->x[0] != last_mgr || (last_pf && pf > last_pf + 10)) warmup_left = 48;
+    last_mgr = c->x[0];
+    last_pf = pf;
+    if (warmup_left > 0) {
+        warmup_left--;
+        return 0;
+    }
+    calls++;
+    if ((calls % (uint64_t)div) == 0) return 0;
+    uint16_t flags;
+    memcpy(&flags, (const void *)(uintptr_t)(c->x[0] + 8), 2);
+    flags &= (uint16_t)~4u;
+    memcpy((void *)(uintptr_t)(c->x[0] + 8), &flags, 2);
+    c->x[8] = 0;
+    static bool logged;
+    if (!logged) {
+        logged = true;
+        LOG("[totk] cubemap/IBL scheduler throttled 1/%d (steady-state; boot warmup 180, gap warmup 48)\n", div);
+    }
+    return 3;
+}
+// Opt-in Atmosphere scattering / Sky LUT scheduler throttle (LARECOMP_ATMO_DIV=<N>, default 0 = off).
+static int fix_atmo_throttle(Cpu *c) {
+    static int div = -1;
+    if (div < 0) {
+        const char *e = getenv("LARECOMP_ATMO_DIV");
+        div = e && *e ? atoi(e) : 0;
+        if (div > 24) div = 24;
+    }
+    if (div <= 1 || !c->x[0] || (uint32_t)c->x[25] != 0) return 0;
+    uint32_t flags = *(const uint32_t *)(uintptr_t)(c->x[0] + 0xa90);
+    if (!(flags & 4u) || (flags & 0x40000u)) return 0;
+    static uint64_t last_mgr, last_pf, calls, warmup_left = 180;
+    uint64_t pf = renderer_present_count();
+    if (c->x[0] != last_mgr || (last_pf && pf > last_pf + 10)) warmup_left = 48;
+    last_mgr = c->x[0];
+    last_pf = pf;
+    if (warmup_left > 0) {
+        warmup_left--;
+        return 0;
+    }
+    calls++;
+    if ((calls % (uint64_t)div) == 0) return 0;
+    c->x[8] = 0;
+    static bool logged;
+    if (!logged) {
+        logged = true;
+        LOG("[totk] atmosphere/sky LUT throttled 1/%d (steady-state; boot warmup 180, gap warmup 48)\n", div);
+    }
+    return 3;
+}
+// nn::ui2d::CapturePane 20:9 UV fix (opt-in: LARECOMP_CAPTURE_PANE_WIDE=1, installed only then - fn_wanted)
+static int fix_capture_pane_uv_wide(Cpu *c) {
+    extern bool widescreen_allowed(void);
+    extern float widescreen_factor(void);
+    if (!widescreen_allowed()) return 0;
+    float g = widescreen_factor();
+    if (!(g > 1.001f)) return 0;
+    float pane_w = vget(c, 10);
+    float layout_w = vget(c, 6);
+    if (layout_w > 100.0f && pane_w > 0.0f && pane_w < layout_w - 0.5f) {
+        vset(c, 6, layout_w * g);
+        static bool logged;
+        if (!logged) {
+            logged = true;
+            LOG("[totk] native CapturePane UV 20:9 fix active (layout_w %.0f -> %.1f for pane_w %.0f, g=%.4f)\n",
+                layout_w, layout_w * g, pane_w, g);
+        }
+    }
+    return 0;
+}
 static int fix_fade_w8(Cpu *c) { return fade_step(c, 8); }
 static int fix_fade_w10(Cpu *c) { return fade_step(c, 10); }
 typedef struct { int version; uint64_t addr, alt; uint32_t word; int (*fn)(Cpu *); const char *what; } Fix;
@@ -294,14 +820,78 @@ static const Fix fixes[] = {  // (canonical addresses, 0x7000000000 + the offset
     {143, 0x7002b23c7c, 0, 0xd100c3ff, fix_cutscene1, "cutscene mark"},
     {143, 0x700042c3bc, 0, 0xd10283ff, fix_cutscene2, "cutscene mark"},
     {143, 0x7000a5a188, 0, 0xf9401008, fix_cutscene3, "cutscene mark"},
+    {143, 0x7000a5a670, 0, 0xb9001a6a, fix_camera_done, "camera animation done"},
     {143, 0x70002db238, 0, 0x52800788, fix_interval_pick, "the interval picked (2 in cutscenes)"},
     {143, 0x7000628c74, 0, 0xbd414260, fix_aspect_cam, "camera aspect (update)"},
     {143, 0x7000b43460, 0, 0xbd406ac0, fix_aspect_setup, "camera aspect (setup)"},
     {143, 0x7001ff04f4, 0, 0x1e211800, fix_aspect_view, "camera aspect (viewport)"},
     {143, 0x700253fbb0, 0, 0x1e211800, fix_aspect_view, "camera aspect (viewport)"},
     {143, 0x70002b036c, 0, 0x0f016681, fix_cooldown, "equipment-switch cooldown"},
+    {143, 0x70006835a4, 0x7000683604, 0x1e38024b, fix_shadow_size, "shadow map size"},
+    {143, 0x70006836a8, 0, 0xb9006a51, fix_shadow_mode_c0, "shadow cascade 0 ortho mode"},
+    {143, 0x7000683724, 0, 0xb90068f8, fix_shadow_mode_cn, "shadow cascade 1-3 ortho mode"},
+    {143, 0x70000c40f0, 0, 0x71000b3f, fix_shadow_snap, "shadow cascade texel snap"},
+    {143, 0x7000586944, 0, 0x39063009, fix_game_fxaa, "the game's FXAA"},
+    {143, 0x7000628c20, 0, 0xbd413660, fix_near_plane, "render near plane"},
+    {143, 0x7000628c30, 0, 0xbd413a60, fix_far_clamp, "render far plane"},
+    {143, 0x70002db2b8, 0, 0xb940128c, fix_hyst_limit, "frame controller over-budget limit"},
+    {143, 0x70002db354, 0, 0xb940168c, fix_hyst_cooldown12, "frame controller cooldown"},
+    {143, 0x70002db3f0, 0, 0xb9401689, fix_hyst_cooldown9, "frame controller cooldown"},
+    {143, 0x7000683500, 0, 0x52817606, fix_shadow_cascades, "shadow cascade count"},
+    {143, 0x7000b866b4, 0, 0xb9400001, fix_point_shadows, "point light shadow budget"},
+    {143, 0x7000683700, 0, 0xbc2778c7, fix_shadow_cull_far, "far-cascade shadow caster cull threshold"},
+    {143, 0x70000bf360, 0, 0x3954c108, fix_cubemap_throttle, "cubemap/IBL scheduler throttle"},
+    {143, 0x7000760cc0, 0, 0xb94a9008, fix_atmo_throttle, "atmosphere/sky LUT throttle"},
+    {143, 0x70001c030c, 0, 0x1e261946, fix_capture_pane_uv_wide, "CapturePane 20:9 UV (nn::ui2d)"},
 };
-int native_patch_c(Cpu *c, uint32_t i) { return fixes[i].fn(c); }
+// The words around the shadow cap hooks, only checked (a different build stops the start, as a changed fix word does):
+// the cascade update's loads and stores of w15 / w16, and the point shadow pool's call.
+// The opt-in fixes' own guards are checked only when their switch is on (NULL: always)
+typedef struct { uint64_t addr; uint32_t word; int (*fn)(Cpu *); } Guard;
+static const Guard guards[] = {
+    {0x7000683418, 0xb940fc0f}, {0x70006834f8, 0x2a0f03f0}, {0x70006834fc, 0xaa0903f1}, {0x7000683504, 0x3800ce30},
+    {0x7000683518, 0x6b01009f}, {0x700068351c, 0x1a9f8024}, {0x700068362c, 0xb904da0f},
+    {0x7000b866b0, 0x940003a8}, {0x7000b866b8, 0xaa1703e0}, {0x7000b866bc, 0xaa1403e2}, {0x7000b866c0, 0xaa1303e3},
+    {0x7000b866c4, 0x94000c6d}, {0x7000b87574, 0x91013260},
+#define G(a, w, f) {a, w, f}
+    G(0x7000683694, 0x5280002e, fix_shadow_mode_c0), G(0x7000683698, 0xbd0d5107, fix_shadow_mode_c0),
+    G(0x70006836a0, 0xf941b492, fix_shadow_mode_c0), G(0x70006836a4, 0x0a711dd1, fix_shadow_mode_c0),
+    G(0x70006836cc, 0x91355106, fix_shadow_mode_c0),
+    G(0x7000683714, 0x0a7819d8, fix_shadow_mode_cn), G(0x7000683720, 0x9b1668e7, fix_shadow_mode_cn),
+    G(0x70000c40e4, 0x1e2638b1, fix_shadow_snap), G(0x70000c40e8, 0x1e243850, fix_shadow_snap),
+    G(0x70000c40fc, 0x7a400904, fix_shadow_snap), G(0x70000c417c, 0x36001bc8, fix_shadow_snap),
+    G(0x70006836fc, 0xbd000711, fix_shadow_cull_far), G(0x7000683704, 0xb9400219, fix_shadow_cull_far),
+    G(0x70006287bc, 0x2d074a91, fix_near_plane), G(0x70006287c8, 0x2d084a91, fix_near_plane),
+    G(0x70006287d4, 0x2d094a91, fix_near_plane), G(0x7000628c14, 0xf9400e68, fix_near_plane),
+    G(0x7000628c24, 0xf9400914, fix_near_plane), G(0x7000628ca4, 0xf9400e69, fix_near_plane),
+    G(0x7000628ca8, 0xf9400529, fix_near_plane),
+    G(0x70000bf354, 0xf940f800, fix_cubemap_throttle), G(0x70000bf358, 0xb40003e0, fix_cubemap_throttle),
+    G(0x70000bf35c, 0xf9400668, fix_cubemap_throttle), G(0x70000bf364, 0x34000388, fix_cubemap_throttle),
+    G(0x70000bf36c, 0x94000451, fix_cubemap_throttle),
+    G(0x7000760cb8, 0xf9459680, fix_atmo_throttle), G(0x7000760cbc, 0x7100033f, fix_atmo_throttle),
+    G(0x7000760cc4, 0x121e0108, fix_atmo_throttle), G(0x7000760cc8, 0x7a400904, fix_atmo_throttle),
+    G(0x7000760ccc, 0x54000100, fix_atmo_throttle),
+    G(0x70001c02ec, 0x2d454106, fix_capture_pane_uv_wide), G(0x70001c0300, 0x1e2418c4, fix_capture_pane_uv_wide),
+    G(0x70001c0318, 0x1e301922, fix_capture_pane_uv_wide), G(0x70001c0324, 0x2d070be6, fix_capture_pane_uv_wide),
+    G(0x70001c0328, 0x1e2a1821, fix_capture_pane_uv_wide),
+#undef G
+};
+// After the fixes' numbers: the touch camera's sites (hle/cam_direct.c), in TOTK 1.4.3's main
+#define NFIX (sizeof fixes / sizeof *fixes)
+int native_patch_c(Cpu *c, uint32_t i) { return i < NFIX ? fixes[i].fn(c) : cam_direct_hook(c, i - (uint32_t)NFIX); }
+// The opt-in fixes are installed only when switched on (off, the site stays the game's own instruction)
+static bool env_pos(const char *name, double min) { const char *e = getenv(name); return e && *e && atof(e) > min; }
+static bool fn_wanted(int (*fn)(Cpu *)) {
+    if (fn == fix_shadow_mode_c0 || fn == fix_shadow_snap) return shadow_stable_on();
+    if (fn == fix_shadow_mode_cn) return shadow_force_ortho_on();
+    if (fn == fix_near_plane) return env_pos("LARECOMP_NEAR_MIN", 0);
+    if (fn == fix_shadow_cull_far) return env_pos("LARECOMP_SHADOW_CULL_SCALE", 0);
+    if (fn == fix_cubemap_throttle) return env_pos("LARECOMP_CUBEMAP_DIV", 1);
+    if (fn == fix_atmo_throttle) return env_pos("LARECOMP_ATMO_DIV", 1);
+    if (fn == fix_capture_pane_uv_wide) return env_pos("LARECOMP_CAPTURE_PANE_WIDE", 0);  // (opt-in until 20:9 screenshots)
+    return true;
+}
+static bool fix_wanted(const Fix *f) { return fn_wanted(f->fn); }
 
 static uint64_t stub_fix(uint32_t *s, uint64_t at, uint64_t site, uint32_t id, uint32_t orig, uint64_t alt) {
     const uint32_t pop[3] = {enc_ldp(16, 17, SP, 0), enc_ldr(30, SP, 16), 0x9100C3FFu};  // (the frame back, add sp #48)
@@ -336,14 +926,19 @@ static void prepare_module(Module *m) {
         uint32_t w = text[i];
         if ((w & 0xFFE0001Fu) == 0xD4000001u || (w & ~31u) == MRS_TPIDR || (w & ~31u) == MRS_TPIDRRO || (w & ~31u) == MSR_TPIDR)
             nsites++;
+        else if (g_tick_mul && ((w & ~31u) == MRS_CNTPCT || (w & ~31u) == MRS_CNTVCT || (w & ~31u) == MRS_CNTFRQ))
+            nsites++;
     }
     bool is_main = m->base == MAIN_BASE;
-    uint64_t nfix = sizeof fixes / sizeof *fixes;
-    uint64_t area = (m->base + m->size + 0xFFFF) & ~0xFFFFull, asize = (nsites * 80 + nfix * 128 + 0x3FFF) & ~0x3FFFull;
+    uint32_t ncam = 0;
+    const CamDirectSite *cam = cam_direct_sites(&ncam);
+    if (!is_main || g_game_version != 143) ncam = 0;
+    uint64_t nfix = NFIX;
+    uint64_t area = (m->base + m->size + 0xFFFF) & ~0xFFFFull, asize = (nsites * 80 + (nfix + ncam) * 128 + 0x3FFF) & ~0x3FFFull;
     if (!asize) asize = 0x4000;
     plat_commit(area, asize);
     uint64_t at = area;
-    unsigned nsvc = 0, ntls = 0, ncnt = 0;
+    unsigned nsvc = 0, ntls = 0, ncnt = 0, nfrq = 0;
     for (uint64_t i = 0; i < nw; i++) {
         uint32_t w = text[i];
         uint64_t site = (uint64_t)(uintptr_t)&text[i];
@@ -352,14 +947,23 @@ static void prepare_module(Module *m) {
         else if ((w & ~31u) == MRS_TPIDRRO) len = stub_tls((uint32_t *)(uintptr_t)at, at, site, w & 31, 288, false), ntls++;
         else if ((w & ~31u) == MRS_TPIDR) len = stub_tls((uint32_t *)(uintptr_t)at, at, site, w & 31, 280, false), ntls++;
         else if ((w & ~31u) == MSR_TPIDR) len = stub_tls((uint32_t *)(uintptr_t)at, at, site, w & 31, 280, true), ntls++;
+        else if (g_tick_mul && ((w & ~31u) == MRS_CNTPCT || (w & ~31u) == MRS_CNTVCT))
+            len = stub_cnt((uint32_t *)(uintptr_t)at, at, site, w & 31), ncnt++;
+        else if (g_tick_mul && (w & ~31u) == MRS_CNTFRQ) len = stub_frq((uint32_t *)(uintptr_t)at, at, site, w & 31), nfrq++;
         else if ((w & ~31u) == MRS_CNTPCT) { text[i] = MRS_CNTVCT | (w & 31); ncnt++; continue; }
         if (!len) continue;
         text[i] = enc_b(site, at);
         at += len;
     }
     unsigned nfixed = 0;
+    for (uint32_t f = 0; is_main && g_game_version == 143 && f < sizeof guards / sizeof *guards; f++) {
+        if (guards[f].fn && !fn_wanted(guards[f].fn)) continue;
+        uint32_t gw = *(const uint32_t *)(uintptr_t)(MAIN_BASE + (guards[f].addr - 0x7000000000ull));
+        if (gw != guards[f].word) FATAL("[native] main+%llx: %08x, not %08x\n",
+                                        (unsigned long long)(guards[f].addr - 0x7000000000ull), gw, guards[f].word);
+    }
     for (uint32_t f = 0; is_main && f < nfix; f++) {
-        if (fixes[f].version != g_game_version) continue;
+        if (fixes[f].version != g_game_version || !fix_wanted(&fixes[f])) continue;
         uint64_t site = MAIN_BASE + (fixes[f].addr - 0x7000000000ull);
         uint64_t alt = fixes[f].alt ? MAIN_BASE + (fixes[f].alt - 0x7000000000ull) : 0;
         uint32_t *w = (uint32_t *)(uintptr_t)site;
@@ -369,13 +973,21 @@ static void prepare_module(Module *m) {
         *w = enc_b(site, at - 128);
         nfixed++;
     }
+    for (uint32_t f = 0; f < ncam; f++) {
+        uint32_t *w = (uint32_t *)(uintptr_t)(MAIN_BASE + cam[f].offset);
+        if (*w != cam[f].word) FATAL("[native] camera hook at main+%x: %08x, not %08x\n", cam[f].offset, *w, cam[f].word);
+        uint64_t site = (uint64_t)(uintptr_t)w;
+        at += stub_fix((uint32_t *)(uintptr_t)at, at, site, (uint32_t)nfix + f, *w, 0);
+        *w = enc_b(site, at - 128);
+    }
     uint64_t t0 = m->base + m->text_off, tsz = (m->text_size + 0xFFF) & ~0xFFFull;
     __builtin___clear_cache((char *)(uintptr_t)t0, (char *)(uintptr_t)(t0 + tsz));
     __builtin___clear_cache((char *)(uintptr_t)area, (char *)(uintptr_t)(area + asize));
     if (mprotect((void *)(uintptr_t)t0, tsz, PROT_READ | PROT_EXEC) || mprotect((void *)(uintptr_t)area, asize, PROT_READ | PROT_EXEC))
         FATAL("[native] %s: the code can't be made executable (errno %d)\n", m->name, errno);
-    LOG("[native] %s: %u svc, %u TLS, %u counter reads rewritten, %u fixes; stubs at %llx (%llu KB)\n", m->name, nsvc,
-        ntls, ncnt, nfixed, (unsigned long long)area, (unsigned long long)(asize >> 10));
+    LOG("[native] %s: %u svc, %u TLS, %u counter reads rewritten%s, %u rate reads, %u fixes; stubs at %llx (%llu KB)\n", m->name,
+        nsvc, ntls, ncnt, g_tick_mul ? " (scaled to 19.2 MHz)" : "", nfrq, nfixed, (unsigned long long)area,
+        (unsigned long long)(asize >> 10));
 }
 
 // The HLE slots as code: slot i = movz x17, #i; b trampoline (-> native_hle_gate)
@@ -397,25 +1009,42 @@ static void prepare_hle(void) {
         FATAL("[native] the HLE slots can't be made executable (errno %d)\n", errno);
 }
 
+// A word the port rewrites itself, or a fix's site (or its other address): a cheat that writes it is not run.
+// w: the word at addr (the code as the file has it, when cheats.c checks a cheat at boot, before this rewrites it).
+bool native_site_reserved(uint64_t addr, uint32_t w) {
+    if ((w & 0xFFE0001Fu) == 0xD4000001u || (w & ~31u) == MRS_TPIDR || (w & ~31u) == MRS_TPIDRRO ||
+        (w & ~31u) == MSR_TPIDR || (w & ~31u) == MRS_CNTPCT)
+        return true;
+    for (uint64_t f = 0; f < sizeof fixes / sizeof *fixes; f++) {
+        if (fixes[f].version != g_game_version) continue;
+        if (addr == MAIN_BASE + (fixes[f].addr - 0x7000000000ull)) return true;
+        if (fixes[f].alt && addr == MAIN_BASE + (fixes[f].alt - 0x7000000000ull)) return true;
+    }
+    return false;
+}
+
 void native_prepare(void) {
     if (!native_on()) return;
-    uint64_t f;
-    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
-    LOG("[native] the game's code runs on the CPU (counter %llu Hz%s)\n", (unsigned long long)f,
-        f == 19200000 ? ", as the Switch's" : ": NOT the Switch's 19.2 MHz - the game's timing will be off");
+    tick_init();
     memset(g_native_tab, 0, sizeof g_native_tab);
     for (int i = 0; i < g_nmodules; i++) prepare_module(&g_modules[i]);
+    cheats_native_ready();   // the pages of the game's code that cheats write made writable, their cheats applied (cheats.c)
     prepare_hle();
 }
 
 // The Switch's tick: the counter the rewritten reads see (rt_ticks, kernel.c)
-uint64_t native_ticks(void) { uint64_t v; __asm__ volatile("mrs %0, cntvct_el0" : "=r"(v)); return v; }
+uint64_t native_ticks(void) {
+    uint64_t v;
+    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(v));
+    return g_tick_mul ? (uint64_t)(((__uint128_t)v * g_tick_mul) >> 32) : v;
+}
 #else
 #include "rt.h"
 bool native_wanted(void) { return false; }
 void native_begin_boot(void) {}
 bool native_on(void) { return false; }
 void native_prepare(void) {}
+bool native_site_reserved(uint64_t addr, uint32_t w) { (void)addr, (void)w; return false; }
 void native_call(Cpu *c, uint64_t addr) { (void)c; (void)addr; }
 void native_thread_end(void) {}
 uint64_t native_ticks(void) { return 0; }

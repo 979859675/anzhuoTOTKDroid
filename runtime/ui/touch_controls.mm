@@ -36,10 +36,14 @@ extern "C" {
 #include "settings.h"
 #include "paths.h"
 #include "astc.h"
+#include "hle/cam_direct.h"
 uint64_t vk_imgui_texture_rgba(const void *rgba, int w, int h);
 bool menu_input_captured(void);  // ui/menu.mm
 void menu_test_open(void);       // ui/menu.mm: opens the in-game menu
+int nfp_reader_state(void);      // services/nfp.c: 1 while the game looks for an amiibo
 void menu_request_close(void);   // ui/menu.mm
+bool input_pad_present(void);    // hle/input.c: a controller with axes (not a fingerprint sensor, #477; from BOTWRecomp 0ea51bb)
+bool input_pad_usable(uint32_t id);
 _Atomic uint64_t g_touch_buttons;  // (runtime/hle/input.c) Switch button bits held on the screen
 _Atomic int32_t g_touch_lx, g_touch_ly;  // left stick, -32767..32767, y up
 _Atomic int32_t g_touch_rx, g_touch_ry;  // right stick
@@ -94,7 +98,7 @@ typedef struct { float x, y, r; int bit; const char *label; bool rect; float w, 
 
 static pthread_mutex_t t_lock = PTHREAD_MUTEX_INITIALIZER;
 // (icon gestures: sx / sy where the finger landed, t0 when, wheel: the power held into the game's wheel)
-static struct { SDL_FingerID id; int ctl; float x, y, dx, dy, sx, sy; uint64_t t0; bool wheel; } fingers[10];
+static struct { SDL_FingerID id; int ctl; float x, y, dx, dy, sx, sy; uint64_t t0; bool wheel, moved; } fingers[10];
 static uint64_t pulse_until[16];  // (icon layout) button bits still held after a short tap, until then (ms)
 static uint64_t keep_icons_until;  // (icon layout) kept through a game menu until then (ms): mode_check
 // Shield surfing (the game's: shield up, jump, then A in the air): the shield button tapped twice and held - the
@@ -293,6 +297,14 @@ static void stick_update(int s) {  // (t_lock held)
 static float drag_dx, drag_dy, drag_vx, drag_vy;
 static uint64_t drag_last_ns;
 
+// The drag given to the game's camera in degrees (hle/cam_direct.c, g_settings.touch_direct): a screen height of travel
+// turns it DEG_PER_HEIGHT at 100%, however fast the finger goes and at any frame rate. Where the camera doesn't take it
+// (a menu, a picker, a camera without a hook), the drag tilts the stick as above.
+#define DEG_PER_HEIGHT 160.0f
+static bool picker_held;  // a finger holds one of the game's lists open: a drag is its stick (recompute)
+static bool direct_on(void) { return !editing && !picker_held && cam_direct_active(); }
+static void direct_feed(float dx, float dy) { cam_direct_drag(dx / disp_h * DEG_PER_HEIGHT, dy / disp_h * DEG_PER_HEIGHT); }
+
 // (the icon layout: always - no right stick drawn, the camera dragged anywhere on the right half)
 static bool drag_camera(void) { return (g_settings.touch_drag_camera || icons_on) && !editing; }
 
@@ -301,6 +313,11 @@ static void drag_frame(void) {  // (t_lock held) once a presented frame
     double dt = drag_last_ns ? (double)(now - drag_last_ns) / 1e9 : 0;
     drag_last_ns = now;
     if (!drag_camera() || !stick[1].on) { drag_vx = drag_vy = drag_dx = drag_dy = 0; return; }
+    if (direct_on()) {  // (the camera has the drag already; Ultrahand's shake is still the stick's)
+        drag_vx = drag_vy = drag_dx = drag_dy = 0;
+        g_touch_rx = cam_direct_shake() * 32767, g_touch_ry = 0;
+        return;
+    }
     if (dt <= 0 || dt > 0.25) dt = 1.0 / 30;
     float sens = g_settings.touch_drag_sens > 0.1f ? g_settings.touch_drag_sens : 1.0f;
     float full = disp_h * 0.8f / sens;  // (pixels a second for a full tilt)
@@ -371,21 +388,27 @@ static void recompute(void) {  // (t_lock held; also once a frame: the power's h
     int aim = -1;  // (icon layout) the finger whose drag tilts the right stick: the bow, throw, weapon, shield
     wheel_held = false;
     bow_held = false;
+    bool lists = false;  // a finger holds one of the game's lists open: a drag is their stick
     for (int i = 0; i < nfingers && !editing; i++) {
         int c = fingers[i].ctl;
         if (c >= 0 && c < 16) b |= 1ull << c;
+        if (c == TB_L || c == TB_UP || c == TB_LEFT || c == TB_RIGHT) lists = true;
         if (c < C_ICON || c >= C_ICON + I_N) continue;
         int k = c - C_ICON;
-        if (IC[k].bit >= 0 && IC[k].bit < 16) b |= 1ull << IC[k].bit;
+        // (while the game looks for an amiibo, the power's touch holds no L: its tap opens the amiibo picker instead -
+        // icon_release - and an L held under the finger reached the game first; held into the wheel, L as usual)
+        bool amiibo_tap = k == I_POWER && !fingers[i].wheel && nfp_reader_state() == 1;
+        if (IC[k].bit >= 0 && IC[k].bit < 16 && !amiibo_tap) b |= 1ull << IC[k].bit;
         if (k == I_POWER) {  // (L while it's held; held long enough, the game's wheel - the drag its stick)
             if (!fingers[i].wheel && now - fingers[i].t0 >= POWER_HOLD_MS) fingers[i].wheel = true;
-            if (fingers[i].wheel) wheel_held = true, wheel_update(fingers[i].x - fingers[i].sx, fingers[i].y - fingers[i].sy), aim = i;
+            if (fingers[i].wheel) lists = true, wheel_held = true, wheel_update(fingers[i].x - fingers[i].sx, fingers[i].y - fingers[i].sy), aim = i;
             continue;
         }
-        if (k == I_WEAPON || k == I_SHIELD) aim = i;
+        if (k == I_WEAPON || k == I_SHIELD) aim = i, lists = true;
         if (k == I_BOW || k == I_R) aim = i;  // (with motion controls on, the phone aims too: TOTK's gyro aiming is its own option)
         if (k == I_BOW || k == I_R) bow_held = true;
     }
+    picker_held = lists;
     if (surf_a_at && now >= surf_a_at) pulse_until[TB_A] = now + PULSE_MS, surf_a_at = 0;  // (shield surfing: A in the air)
     for (int i = 0; i < 16; i++) if (pulse_until[i] > now) b |= 1ull << i;
     g_touch_buttons = b;
@@ -399,6 +422,7 @@ static void recompute(void) {  // (t_lock held; also once a frame: the power's h
     // bow or a throw it keeps turning the camera (drag_frame)
     int ak = aim >= 0 ? fingers[aim].ctl - C_ICON : -1;
     bool picker = ak == I_WEAPON || ak == I_SHIELD || ak == I_POWER;  // (and the power's wheel)
+    if (aim >= 0 && !picker && direct_on()) aim = -1;  // (the bow's and the throw's drag turns the aim directly)
     float ox = 0, oy = 0;  // (the drag that tilts it)
     if (aim >= 0 && stick[1].on && picker) ox = stick[1].kx - stick[1].cx, oy = stick[1].ky - stick[1].cy;
     else if (aim >= 0 && !stick[1].on) ox = fingers[aim].x - fingers[aim].sx, oy = fingers[aim].y - fingers[aim].sy;
@@ -417,12 +441,15 @@ static void recompute(void) {  // (t_lock held; also once a frame: the power's h
 }
 
 // (icon layout) a finger off an icon control: a tap shorter than PULSE_MS keeps its button that long; the power held
-// into the game's wheel: the slot its drag pointed at (not when the touch was cancelled)
-static void icon_release(int f, bool cancelled) {  // (t_lock held)
+// into the game's wheel: the slot its drag pointed at (not when the touch was cancelled). While the game looks for an
+// amiibo (the Purah Pad's amiibo ability aimed), the power's tap opens the menu on the amiibo picker instead of
+// pressing L (true: the caller opens it, after the lock)
+static bool icon_release(int f, bool cancelled) {  // (t_lock held)
     int c = fingers[f].ctl;
-    if (editing || c < C_ICON || c >= C_ICON + I_N) return;
+    if (editing || c < C_ICON || c >= C_ICON + I_N) return false;
     int k = c - C_ICON;
     uint64_t now = SDL_GetTicks();
+    if (k == I_POWER && !fingers[f].wheel && !cancelled && nfp_reader_state() == 1) return true;
     if (k == I_POWER && fingers[f].wheel) {
         if (!cancelled && wheel_pick >= 0) {  // (the wheel's pick)
             wheel_stick_until = now + WHEEL_STICK_MS, wheel_rx = g_touch_rx, wheel_ry = g_touch_ry;
@@ -436,6 +463,7 @@ static void icon_release(int f, bool cancelled) {  // (t_lock held)
     if (k == I_WEAPON || k == I_SHIELD || (k == I_POWER && fingers[f].wheel)) keep_icons_until = now + 5000;
     if (k == I_INVENTORY) keep_icons_until = 0;
     if (k == I_BLOCK) block_up_ms = now;  // (a second touch soon: shield surfing)
+    return false;
 }
 
 static void release_all(void) {
@@ -526,7 +554,7 @@ extern "C" bool touch_controls_visible(void) {
     uint64_t now = SDL_GetTicks();
     if (now - checked_ms > 250) {
         checked_ms = now;
-        bool pad = SDL_HasGamepad();
+        bool pad = input_pad_present();
         if (pad && !hide_auto) release_all();
         hide_auto = pad;
     }
@@ -581,8 +609,10 @@ static bool overlay_drag(const SDL_Event *e, float x, float y) {  // true: the f
 // SDL events (the UI thread): true when the event was for the on-screen controls.
 extern "C" bool touch_controls_event(const SDL_Event *e) {
     switch (e->type) {
-    case SDL_EVENT_GAMEPAD_ADDED: hide_auto = true; release_all(); return false;
-    case SDL_EVENT_GAMEPAD_REMOVED: hide_auto = SDL_HasGamepad(); return false;
+    case SDL_EVENT_GAMEPAD_ADDED:
+        if (input_pad_usable(e->gdevice.which)) hide_auto = true, release_all();
+        return false;
+    case SDL_EVENT_GAMEPAD_REMOVED: hide_auto = input_pad_present(); return false;
     case SDL_EVENT_KEY_DOWN:
         if (e->key.scancode == SDL_SCANCODE_AC_BACK && !e->key.repeat) {
             if (editing) { edit_end(C_CANCEL); return true; }
@@ -617,7 +647,7 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
         if (k >= 0 && icons_on) pos_of2(k, &cx, &cy);
         else if (k >= 0) pos_of(k, &cx, &cy);
         else cx = x, cy = y;
-        fingers[nfingers] = {e->tfinger.fingerID, ctl, x, y, cx - x, cy - y, x, y, SDL_GetTicks(), false};
+        fingers[nfingers] = {e->tfinger.fingerID, ctl, x, y, cx - x, cy - y, x, y, SDL_GetTicks(), false, false};
         if (!editing && ctl == C_ICON + I_BLOCK && SDL_GetTicks() - block_up_ms < SURF_TAP_MS) {  // (shield surfing)
             uint64_t now = SDL_GetTicks();
             pulse_until[TB_X] = now + PULSE_MS, surf_a_at = now + SURF_A_MS;
@@ -632,6 +662,8 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
             else stick_update(s);
         }
         if (ctl == C_MENU && !editing) act = C_MENU;
+        if (ctl == TB_L && !editing && nfp_reader_state() == 1)  // (the classic layout's L: the amiibo's, as the power's)
+            fingers[nfingers - 1].ctl = C_NONE, act = C_MENU;
         if (is_bar(ctl)) act = ctl;
     } else if (e->type == SDL_EVENT_FINGER_MOTION && f >= 0) {
         float px = fingers[f].x, py = fingers[f].y;
@@ -648,8 +680,22 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
                 fingers[f].sx = x, fingers[f].sy = y;
             }
         }
-        if (fingers[f].ctl == C_RSTICK && drag_camera()) {  // (its travel: drag_frame turns it into the tilt)
-            drag_dx += x - px, drag_dy += y - py;
+        int fc = fingers[f].ctl;
+        static int cam_log = -1;  // LARECOMP_CAM_LOG=1 (hle/cam_direct.c): the drag's events beside the camera's steps
+        if (cam_log < 0) cam_log = getenv("LARECOMP_CAM_LOG") != NULL;
+        if (cam_log) fprintf(stderr, "[cam] finger t %.1f ctl %d d %.1f %.1f direct %d\n", (double)SDL_GetTicksNS() / 1e6, fc, x - px, y - py, direct_on());
+        if ((fc == C_ICON + I_BOW || fc == C_ICON + I_R) && !stick[1].on && direct_on()) {
+            // (the aim, by the button's own finger: past a small slop, so a tap's wobble doesn't move it)
+            float sx = fingers[f].x - fingers[f].sx, sy = fingers[f].y - fingers[f].sy, slop = disp_h * 0.012f;
+            if (fingers[f].moved || sx * sx + sy * sy > slop * slop) {
+                if (fingers[f].moved) direct_feed(x - px, y - py);
+                fingers[f].moved = true;
+                fingers[f].sx = x, fingers[f].sy = y;  // (were the stick to take over, from here: not from where it landed)
+            }
+        }
+        if (fc == C_RSTICK && drag_camera()) {  // (its travel: the camera's, or drag_frame turns it into the tilt)
+            if (direct_on()) direct_feed(x - px, y - py);
+            else drag_dx += x - px, drag_dy += y - py;
             stick[1].kx = x, stick[1].ky = y;
         } else if (fingers[f].ctl >= C_EDIT2 || (fingers[f].ctl >= 200 && fingers[f].ctl < 200 + K_N)) {
             // (editing) the control follows the finger, kept on the screen
@@ -665,7 +711,7 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
         }
     } else if ((e->type == SDL_EVENT_FINGER_UP || e->type == SDL_EVENT_FINGER_CANCELED) && f >= 0) {
         if ((fingers[f].ctl == C_STICK || fingers[f].ctl == C_RSTICK) && !editing) stick_release(fingers[f].ctl == C_RSTICK);
-        icon_release(f, e->type == SDL_EVENT_FINGER_CANCELED);
+        if (icon_release(f, e->type == SDL_EVENT_FINGER_CANCELED)) act = C_MENU;
         fingers[f] = fingers[--nfingers];
     }
     recompute();
