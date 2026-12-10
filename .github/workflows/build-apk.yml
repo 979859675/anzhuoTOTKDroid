@@ -114,9 +114,8 @@ jobs:
       - name: Build the APK
         id: gradle
         working-directory: android/totkrecompandroid
-        env:
-          # the game library's key (the server's lib_key must be the same): encrypts libmain.so; empty = plain (as before)
-          TOTK_LIB_KEY: ${{ secrets.ANDROID_LIB_KEY }}
+        # No game key: the game library ships plain (libmain.so), so the login needs no server key (the
+        # ANDROID_LIB_KEY secret is not passed to the build; TOTK_LIB_KEY stays unset, so encryptMainLib is skipped).
         run: |
           LOG="$RUNNER_TEMP/gradle.log"
           set +e
@@ -147,6 +146,16 @@ jobs:
             echo "::error title=signature::built-in=[$EXP] signed=[$GOT]"
             exit 1
           fi
+
+      # The APK must not need a game key: no encrypted library in it (LibKey.java, build.gradle.kts encryptMainLib).
+      - name: Check that the APK has no encrypted game library
+        run: |
+          APK=$(ls android/totkrecompandroid/app/build/outputs/apk/release/*.apk | head -n 1)
+          if unzip -l "$APK" | grep -q "assets/libmain.bin"; then
+            echo "::error title=game-key::the APK still has an encrypted library (assets/libmain.bin)"
+            exit 1
+          fi
+          echo "no encrypted library in the APK"
 
       - name: Keep the Gradle log
         if: always()
