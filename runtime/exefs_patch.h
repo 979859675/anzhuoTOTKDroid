@@ -29,10 +29,6 @@ typedef struct {
 
 void exefs_writes_free(ExefsWrites *w);
 
-// Whether a file name of a mod's exefs folder is a code plugin: exlaunch's subsdk<N> (the word "subsdk" and decimal digits,
-// no extension, any case). The port runs no mod plugin, so a mod that has one has its ExeFS patch files left out.
-int exefs_is_plugin_name(const char *name);
-
 // Whether name (hex digits, any case, of 1 to 64 digits; trailing zeros may be left out) is main's build id (bid, hex of
 // its 32 bytes, 64 digits). Atmosphere and the emulators match names this way.
 int exefs_bid_match(const char *name, const char *bid);

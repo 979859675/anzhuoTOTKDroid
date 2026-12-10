@@ -1752,7 +1752,7 @@ static void version_rows(bool busy, bool focus) {
                                         "one starts TOTKDroid again with it.");
         if (busy || g_switching_to || (!set_up && v != cur)) opt_disable_next();
         if (opt_radio(label.c_str(), v == cur, desc.c_str()) && v != cur && set_up) switch_to_version(v);
-        if (focus && v == cur) ImGui::SetFocusID(ImGui::GetItemID(), ImGui::GetCurrentWindow());
+        if (focus && v == cur) ImGui::SetFocusID(opt_row_id(), ImGui::GetCurrentWindow());
     }
 }
 
@@ -1990,6 +1990,7 @@ static bool g_home_bg;  // the app is in the background (the carousel's timer wa
 
 // A big action of the start screen: its Zonai icon (Image Gen, its own colours - never the arrow's dark tint), a name
 // over a line of description, an arrow. kind 0 PLAY, 1 SETTINGS, 2 SET UP GAME FILES.
+static int g_home_left_frame = -1;  // the frame one of the home's buttons (PLAY, Settings, Set up) had the cursor
 static bool home_button(const char *id, int kind, ui::ZonaiIcon ic, const char *name, const char *desc, bool enabled,
                         float w) {
     using namespace ui;
@@ -2014,6 +2015,7 @@ static bool home_button(const char *id, int kind, ui::ZonaiIcon ic, const char *
     bool hit = ImGui::InvisibleButton("##home", ImVec2(w, h), ImGuiButtonFlags_EnableNav);
     ImGui::PopStyleColor();
     bool foc = nav_focused(), held = ImGui::IsItemActive();
+    if (ImGui::IsItemFocused()) g_home_left_frame = ImGui::GetFrameCount();
     bool hov = ImGui::IsItemHovered() && ImGui::GetIO().MouseSource == ImGuiMouseSource_Mouse;
     ImGui::EndDisabled();
     ImGui::PopID();
@@ -2094,6 +2096,11 @@ static void home_carousel(ImVec2 p, float w, bool draw_only_measure, float *out_
     // the slide: one link over its whole area
     ImGui::SetCursorScreenPos(a);
     ImGui::PushID("carousel");
+    // Up and down between the buttons on the left stay there: to ImGui the tall card beside them is nearer than the
+    // button above (up on Settings went to the card, PLAY could not be reached; BOTWRecomp 106a91d1)
+    ImGuiContext &gc = *ImGui::GetCurrentContext();
+    ImGui::PushItemFlag(ImGuiItemFlags_NoNav, g_home_left_frame == ImGui::GetFrameCount() && gc.NavMoveScoringItems &&
+                                                  (gc.NavMoveDir == ImGuiDir_Up || gc.NavMoveDir == ImGuiDir_Down));
     ImGui::PushStyleColor(ImGuiCol_NavCursor, 0);
     bool open = ImGui::InvisibleButton("##slide", ImVec2(w, main_h), ImGuiButtonFlags_EnableNav);
     ImGui::PopStyleColor();
@@ -2192,6 +2199,7 @@ static void home_carousel(ImVec2 p, float w, bool draw_only_measure, float *out_
         icon(dl, I_ARROW_RIGHT, ImVec2(x + 24 * k, ny + 24 * k), 18);
     }
     dl->AddRect(a, b, UI_RGBA(0xC7, 0xC6, 0xA6, 0x38), 16 * k, 0, fmaxf(1, k));
+    ImGui::PopItemFlag();
     ImGui::PopID();
     // the timer: one, 5 s from the last change; it doesn't run while waiting (it starts over when it may again)
     bool waits = n < 2 || paused || touching || focus_in || g_home_bg || ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId);
@@ -2477,6 +2485,7 @@ extern "C" void launcher_run(const char *root) {
     ImGuiIO &io = ImGui::GetIO();
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
     io.IniFilename = NULL;
+    io.ConfigDebugHighlightIdConflicts = false;  // (a message for programmers: not over a player's menu)
     // fonts belong to this context: back here via "Title screen" (in-place reboot) the previous run's are gone with
     // its context, so load them again (a stale pointer here aborted in PushFont - user, 0.1 RC)
     g_font_small = g_font_menu = g_font_title = NULL;
@@ -2508,7 +2517,7 @@ extern "C" void launcher_run(const char *root) {
         fprintf(stderr, "[ui] the start screen's fonts didn't build: ImGui's default font instead\n");
         io.Fonts->Clear();
         g_font_small = g_font_menu = g_font_title = io.Fonts->AddFontDefault();
-    }
+    } else io.Fonts->ClearInputData();  // (the font files, each face's own copy: a phone's CJK one is ~20 MB, seven faces)
     ImGuiStyle &st = ImGui::GetStyle();
     st.Colors[ImGuiCol_Header] = ImVec4(0, 0, 0, 0);
     st.Colors[ImGuiCol_HeaderHovered] = ImVec4(1, 1, 1, 0.08f);

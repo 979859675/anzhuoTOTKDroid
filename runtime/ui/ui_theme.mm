@@ -125,6 +125,7 @@ bool add_fonts(ImFontAtlas *atlas, float pd) {
     memset(c, 0, sizeof *c);
     c->ctx = keep;
     c->baked_k = pd;
+    atlas->Flags |= ImFontAtlasFlags_NoPowerOfTwoHeight;  // (Japanese, Korean, Chinese: the next power of two is up to twice the memory)
     // Latin with its accents, Latin Extended-A, dashes and quotes, the ellipsis, arrows, the check mark
     static const ImWchar ranges[] = {0x20, 0xFF, 0x100, 0x17F, 0x2010, 0x2027, 0x2030, 0x203A, 0x2190, 0x2193, 0x2713, 0x2713, 0};
     bool ok = true;
@@ -139,7 +140,7 @@ bool add_fonts(ImFontAtlas *atlas, float pd) {
         cfg.OversampleH = 1, cfg.OversampleV = 1, cfg.PixelSnapH = true;
         float px = roundf(k_face[f].css * EM * pd);
         c->face[f] = atlas->AddFontFromFileTTF(path, px, &cfg, k_face[f].ranges ? k_face[f].ranges : ranges);
-        if (c->face[f] && !k_face[f].ranges) i18n_merge_fonts(atlas, px);  // (the menu language's other letters: ui/i18n.mm)
+        if (c->face[f] && !k_face[f].ranges) i18n_merge_fonts(atlas, px, path);  // (the menu language's other letters: ui/i18n.mm)
         else ok = false;
     }
     return ok;

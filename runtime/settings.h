@@ -5,16 +5,6 @@ enum { OVERLAY_FPS = 1, OVERLAY_THROTTLE = 2, OVERLAY_GPU = 4, OVERLAY_CPU = 8, 
        OVERLAY_ALL = 63 };
 #include <stdbool.h>
 
-// TEST BUILD SWITCHES for the crash bisect (remove once the crash is found).
-// DIAG_NO_GROWTH: 1 = no heap growth (SetHeapSize and the HeapDef table) and no resource size table merge.
-#define DIAG_NO_GROWTH 0
-// DIAG_NO_MOD_REPLACED: 1 = the mods' replacement RomFS files are not served (the game's files stay).
-#define DIAG_NO_MOD_REPLACED 0
-// DIAG_NO_MOD_ADDED: 1 = the mods' new RomFS files (not in the game's romfs) are not added.
-#define DIAG_NO_MOD_ADDED 1
-// DIAG_SKIP_FILES: 1 = the mods' replacements of Pack/ZsDic.pack.zs and Pack/ResidentCommon.pack.zs are not served.
-#define DIAG_SKIP_FILES 1
-
 enum { ASPECT_UNLOCKED = 0, ASPECT_ORIGINAL = 1, ASPECT_STRETCH = 2 };
 enum { RES_MATCH = 0, /* 1..8 = 1x..8x */ RES_DYNAMIC = 9, RES_Q75 = 10, RES_Q25 = 11, RES_Q50 = 12 };
 // (11 was 67% of the display: larecomp.ini "67%" now loads as RES_Q75)
@@ -54,7 +44,6 @@ typedef struct {
     int lsfg_mult, lsfg_flow;
     bool motion;          // the phone's (or a controller's) gyroscope as the controller's motion sensor (hle/motion.c)
     int rumble;           // the game's vibration, % strength (0 off) on the controller, or the phone without one (hle/input.c)
-    int heap_grow_mb;     // the game's heaps grown by this many MiB (its HeapDef and guest heap, services/heapdef.c); 0 off
     int shadow_res;       // the game's shadow map size: 0 its own, 288, 256 (native.c fix_shadow_size)
     bool game_fxaa;       // the game's own FXAA pass (native.c fix_game_fxaa)
     bool shadows;         // the game's shadows drawn (off: the depth-only passes outside the 3D scene's targets skipped -

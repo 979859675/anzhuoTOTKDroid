@@ -31,7 +31,6 @@ Settings g_settings = {
     .autoplay = true,
     .motion = true,
     .rumble = 100,
-    .heap_grow_mb = 124,
     .game_fxaa = 1,
     .shadows = true,
     .lsfg_mult = 2,
@@ -230,7 +229,6 @@ void settings_reset_defaults(void) {
     g_settings.lsfg_flow = d->lsfg_flow;
     g_settings.motion = d->motion;
     g_settings.rumble = d->rumble;
-    g_settings.heap_grow_mb = d->heap_grow_mb;
     g_settings.shadow_res = d->shadow_res;
     g_settings.game_fxaa = d->game_fxaa;
     g_settings.shadows = d->shadows;
@@ -291,7 +289,6 @@ void settings_load(void) {
         else if (!strcmp(key, "lsfg_flow")) g_settings.lsfg_flow = atoi(val) <= 0 ? 0 : atoi(val) < 25 ? 25 : atoi(val) > 100 ? 100 : atoi(val);
         else if (!strcmp(key, "motion")) g_settings.motion = atoi(val) != 0;
         else if (!strcmp(key, "rumble")) g_settings.rumble = atoi(val) >= 0 && atoi(val) <= 300 ? atoi(val) : 100;
-        else if (!strcmp(key, "heap_grow_mb")) g_settings.heap_grow_mb = atoi(val) >= 0 && atoi(val) <= 512 ? atoi(val) : 124;
         else if (!strcmp(key, "shadow_res")) g_settings.shadow_res = atoi(val) == 288 || atoi(val) == 256 ? atoi(val) : 0;
         else if (!strcmp(key, "game_fxaa")) g_settings.game_fxaa = atoi(val) != 0;
         else if (!strcmp(key, "shadows")) g_settings.shadows = atoi(val) != 0;
@@ -422,7 +419,6 @@ void settings_save(void) {
     fprintf(f, "show_fps = %d\n", g_settings.show_fps);
     fprintf(f, "lsfg = %d\nlsfg_mult = %d\nlsfg_flow = %d\n", g_settings.lsfg, g_settings.lsfg_mult, g_settings.lsfg_flow);
     fprintf(f, "rumble = %d\n", g_settings.rumble);
-    fprintf(f, "heap_grow_mb = %d\n", g_settings.heap_grow_mb);
     fprintf(f, "shadow_res = %d\n", g_settings.shadow_res);
     fprintf(f, "game_fxaa = %d\n", g_settings.game_fxaa);
     fprintf(f, "shadows = %d\n", g_settings.shadows ? 1 : 0);

@@ -7,6 +7,9 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
 
 #include "../../paths.h"
 #include "../../settings.h"
@@ -2299,6 +2302,15 @@ void ui_window_init(void) {
                 setenv("IR3_SHADER_DEBUG", "nouboopt", 1);
                 LOG("[vk] %s: IR3_SHADER_DEBUG=nouboopt (shadows drawn red, #32)\n", model);
             }
+            // The Adreno 740 on One UI 9 uses the newer Qualcomm UBWC flag layout when Android composites the game with
+            // another layer (overlay corruption under Turnip): match it before the driver loads (BOTWRecomp 4ec94b52)
+            const char *custom_driver = getenv("LARECOMP_VK_DRIVER");
+            char one_ui[PROP_VALUE_MAX];
+            if (custom_driver && *custom_driver && !getenv("FD_DEV_FEATURES") && n == 740 &&
+                __system_property_get("ro.build.version.oneui", one_ui) > 0 && atoi(one_ui) >= 90000) {
+                setenv("FD_DEV_FEATURES", "enable_tp_ubwc_flag_hint=1", 0);
+                LOG("[vk] Adreno 740 on One UI %s: FD_DEV_FEATURES=enable_tp_ubwc_flag_hint=1 (overlay corruption)\n", one_ui);
+            }
         }
         g_lrz_at_start = lrz != 0;
         if (!lrz && !getenv("TU_DEBUG")) setenv("TU_DEBUG", "nolrz", 1);
@@ -2444,6 +2456,19 @@ bool vk_driver_is_turnip(void) {
     return t > 0;
 }
 
+// Arm's proprietary driver (Mali): its major revision (44 of "v1.r44p1-..."), -1 on others (exec.c cb1_opaque)
+int vk_driver_arm_major(void) {
+    static int r = -2;
+    if (r == -2) {
+        if (!g_vk.phys) return -1;
+        VkPhysicalDeviceDriverProperties d = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        VkPhysicalDeviceProperties2 p = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &d};
+        vkGetPhysicalDeviceProperties2(g_vk.phys, &p);
+        r = d.driverID == VK_DRIVER_ID_ARM_PROPRIETARY ? vk_arm_driver_major(d.driverInfo) : -1;
+    }
+    return r;
+}
+
 // Mesa's RADV (the Xclipse builds players load: radv-xclipse): the game's memory through its exported file broke the
 // game's first access to it (exec.c vk_heap_file_asked)
 bool vk_driver_is_radv(void) {
@@ -2455,6 +2480,20 @@ bool vk_driver_is_radv(void) {
         r = d.driverID == VK_DRIVER_ID_MESA_RADV;
     }
     return r > 0;
+}
+
+// Samsung's own driver on the Xclipse 530: its exported files take no memory the CPU can use, and its map moved to the
+// heap's address took a SIGBUS at the game's first atomic there (#61, driver 25.3.21; exec.c vk_heap_file_asked). Not the
+// other Xclipses: the 940 took the moved map.
+bool vk_driver_is_xclipse530(void) {
+    static int x = -1;
+    if (x < 0 && g_vk.phys) {
+        VkPhysicalDeviceDriverProperties d = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        VkPhysicalDeviceProperties2 p = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &d};
+        vkGetPhysicalDeviceProperties2(g_vk.phys, &p);
+        x = d.driverID == VK_DRIVER_ID_SAMSUNG_PROPRIETARY && strstr(p.properties.deviceName, "Xclipse 530") != NULL;
+    }
+    return x > 0;
 }
 #endif
 

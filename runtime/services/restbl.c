@@ -295,6 +295,3 @@ uint8_t *restbl_pack(const Restbl *t, size_t *zn) {
     free(raw);
     return z;
 }
-
-// zstd_raw_frame for another table (heapdef.c): a zstd frame of raw blocks holding raw, malloc'd; NULL when it fails.
-uint8_t *restbl_zstd_raw(const uint8_t *raw, size_t n, size_t *zn) { return zstd_raw_frame(raw, n, zn); }

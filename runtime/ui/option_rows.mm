@@ -21,6 +21,8 @@ static bool g_next_disabled;
 void opt_disable_next(void) { g_next_disabled = true; }
 static bool g_focus_req, g_take_first;  // (opt_focus_first: requested / this page's first row takes it)
 void opt_focus_first(bool on) { g_focus_req = on; }
+static ImGuiID g_row_id;
+unsigned opt_row_id(void) { return g_row_id; }
 static bool g_held;          // the focused row's left / right has been held a while (steppers go faster)
 static ImGuiID g_drag_id;    // a slider being dragged along its track (a finger or the mouse)
 static bool g_page_has_title;
@@ -254,7 +256,7 @@ static bool row_item(Row &r, bool *hovered = NULL, bool *focused = NULL) {
     ImGui::PushStyleColor(ImGuiCol_NavCursor, 0);  // (our own ring)
     bool clicked = ImGui::InvisibleButton("##row", ImVec2(r.b.x - r.a.x, r.b.y - r.a.y), ImGuiButtonFlags_EnableNav);
     ImGui::PopStyleColor();
-    r.id = ImGui::GetItemID();
+    r.id = g_row_id = ImGui::GetItemID();
     bool foc = nav_focused(), hov = ImGui::IsItemHovered() && ImGui::GetIO().MouseSource == ImGuiMouseSource_Mouse;
     bool held = ImGui::IsItemActive() && g_drag_id != r.id;
     ImGui::EndDisabled();
