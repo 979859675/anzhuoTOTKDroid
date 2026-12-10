@@ -102,10 +102,16 @@ const char *const g_language_names[N_LANGUAGES] = {"Auto", "Japanese", "English"
                                                    "Chinese (Traditional)", "Portuguese (Brazil)",
                                                    "Spanish (Latin America)", "French (Canada)"};
 
+// TEST: the game's text and the app's menus in English, whatever the setting or the phone's language is. 0 lifts it.
+#ifndef FORCE_LANGUAGE_EN
+#define FORCE_LANGUAGE_EN 1
+#endif
+
 // The app's own menus (ui/i18n.mm): the game's Language when one is chosen - one setting for both, read once (the menus
 // change when the app starts again) - else the phone's first preferred language, which is the app's own when Android
 // 13+ has one set for it (res/xml/locales_config.xml)
 const char *settings_menu_language(void) {
+if (FORCE_LANGUAGE_EN) return "en";
 #ifdef __ANDROID__
     static const char *lang;
     if (!lang) {
@@ -196,6 +202,7 @@ static const char *host_language(void) {
 }
 
 const char *settings_language(void) {
+if (FORCE_LANGUAGE_EN) return "en-US";
     int i = g_settings.language;
     const char *code = i > LANG_AUTO && i < N_LANGUAGES ? g_language_codes[i] : host_language();
     return code;
